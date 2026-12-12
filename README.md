@@ -89,29 +89,6 @@ sudo apt-get update && sudo apt-get install -y \
   libxkbcommon-dev libwayland-dev pkg-config
 ```
 
-## Architecture
-
-```text
-baixar/
-├── assets/tray/                  # Embedded brand squircle & @2x macOS template tray icons
-├── crates/
-│   ├── baixar-core/              # Headless pure-Rust download engine & state manager
-│   │   ├── http_engine.rs        # Multi-segment reqwest + tokio HTTP/HTTPS downloader
-│   │   ├── bt_engine.rs          # Embedded librqbit 9.x BitTorrent / Magnet engine
-│   │   ├── speed_limit.rs        # 3-tier speed limit policy + async token bucket
-│   │   ├── tracker.rs            # Concurrent public tracker sync (ngosang / XIU2)
-│   │   ├── db.rs                 # SQLite (WAL) persistence & batched dirty flushes
-│   │   ├── settings.rs           # Atomic settings.json with corruption recovery
-│   │   ├── sanitize.rs           # Cross-platform filename sanitization & collision handling
-│   │   ├── url_parser.rs         # URL / Magnet / InfoHash / cURL parser
-│   │   └── manager.rs            # Unified async scheduler, snapshots & event broadcast
-│   ├── baixar-tray/              # Cross-platform system tray, menu & macOS speedometer
-│   └── baixar-app/               # CPUI native Liquid Glass UI & macOS AppKit bridge
-├── packaging/homebrew/           # Homebrew Cask & Formula templates
-├── scripts/render-homebrew.sh    # Renders Cask & Formula with release SHA-256 checksums
-└── .github/workflows/            # Cross-platform CI, Release & Homebrew tap automation
-```
-
 ## Configuration & Environment Variables
 
 | Variable | Description | Default |
