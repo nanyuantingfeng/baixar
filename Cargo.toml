@@ -29,7 +29,7 @@ librqbit = "9"
 muda = "0.17"
 notify-rust = "4"
 open = "5"
-parking_lot = "0.12"
+parking_lot = "0.13"
 png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "http2", "charset"] }
 rusqlite = { version = "0.35", features = ["bundled"] }

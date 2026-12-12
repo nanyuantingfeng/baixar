@@ -623,7 +623,7 @@ dependencies = [
  "futures-util",
  "librqbit",
  "open",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
