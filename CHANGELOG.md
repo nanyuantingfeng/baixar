@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Notification Center with direct jump-to-task inline expansion and OS completion/error notifications.
 - **Project Infrastructure**
   - Cross-platform GitHub Actions CI (`macOS`, `Linux`, `Windows` + Intel Mac cross-check) and tagged Release pipeline generating signed macOS `.app` bundles, binaries, and `SHA256SUMS.txt`.
+  - Homebrew Cask & Formula templates (`packaging/homebrew/`), renderer script (`scripts/render-homebrew.sh`), and automated publishing to `nanyuantingfeng/homebrew-tap` on stable releases.
+  - CLI `--version` / `--help` flags for `baixar`.
 
 [Unreleased]: https://github.com/nanyuantingfeng/baixar/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/nanyuantingfeng/baixar/releases/tag/v0.1.0

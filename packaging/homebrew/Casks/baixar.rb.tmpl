@@ -1,0 +1,30 @@
+cask "baixar" do
+  arch arm: "arm64", intel: "x86_64"
+
+  version "{{VERSION}}"
+  sha256 arm:   "{{SHA256_MACOS_APP_ARM64}}",
+         intel: "{{SHA256_MACOS_APP_X86_64}}"
+
+  url "https://github.com/nanyuantingfeng/baixar/releases/download/v#{version}/Baixar-v#{version}-macos-#{arch}.app.zip"
+  name "Baixar"
+  desc "Native pure-Rust macOS Liquid Glass system tray download manager"
+  homepage "https://github.com/nanyuantingfeng/baixar"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on macos: ">= :big_sur"
+
+  app "Baixar.app"
+  binary "#{appdir}/Baixar.app/Contents/MacOS/baixar"
+
+  uninstall quit: "app.baixar.Baixar"
+
+  zap trash: [
+    "~/Library/Application Support/app.baixar.Baixar",
+    "~/Library/Caches/app.baixar.Baixar",
+    "~/Library/Preferences/app.baixar.Baixar.plist",
+  ]
+end

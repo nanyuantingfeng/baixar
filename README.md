@@ -43,6 +43,16 @@
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```bash
+# macOS desktop app (installs Baixar.app + baixar command in PATH)
+brew install --cask nanyuantingfeng/tap/baixar
+
+# Standalone CLI / tray binary (macOS Apple Silicon, Intel & Linux x86_64)
+brew install --formula nanyuantingfeng/tap/baixar
+```
+
 ### Prebuilt Releases
 
 Download the latest release for your platform from the [GitHub Releases](https://github.com/nanyuantingfeng/baixar/releases) page:
@@ -97,7 +107,9 @@ baixar/
 │   │   └── manager.rs            # Unified async scheduler, snapshots & event broadcast
 │   ├── baixar-tray/              # Cross-platform system tray, menu & macOS speedometer
 │   └── baixar-app/               # CPUI native Liquid Glass UI & macOS AppKit bridge
-└── .github/workflows/            # Cross-platform CI & automated Release packaging
+├── packaging/homebrew/           # Homebrew Cask & Formula templates
+├── scripts/render-homebrew.sh    # Renders Cask & Formula with release SHA-256 checksums
+└── .github/workflows/            # Cross-platform CI, Release & Homebrew tap automation
 ```
 
 ## Configuration & Environment Variables

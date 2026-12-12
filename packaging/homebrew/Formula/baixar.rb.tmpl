@@ -1,0 +1,33 @@
+class Baixar < Formula
+  desc "Native pure-Rust system tray download manager (HTTP/HTTPS + BitTorrent)"
+  homepage "https://github.com/nanyuantingfeng/baixar"
+  version "{{VERSION}}"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/nanyuantingfeng/baixar/releases/download/v#{version}/baixar-v#{version}-macos-arm64.tar.gz"
+      sha256 "{{SHA256_MACOS_BIN_ARM64}}"
+    end
+
+    on_intel do
+      url "https://github.com/nanyuantingfeng/baixar/releases/download/v#{version}/baixar-v#{version}-macos-x86_64.tar.gz"
+      sha256 "{{SHA256_MACOS_BIN_X86_64}}"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/nanyuantingfeng/baixar/releases/download/v#{version}/baixar-v#{version}-linux-x86_64.tar.gz"
+      sha256 "{{SHA256_LINUX_BIN_X86_64}}"
+    end
+  end
+
+  def install
+    bin.install "baixar"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/baixar --version")
+  end
+end

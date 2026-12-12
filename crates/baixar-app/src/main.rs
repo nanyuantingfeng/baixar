@@ -1222,6 +1222,24 @@ fn dispatch_os_notification(event: &CoreEvent, snap: &CoreSnapshot) {
 }
 
 fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("baixar {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Baixar {} — Native pure-Rust system tray download manager\n\n\
+             Usage: baixar [OPTIONS]\n\n\
+             Options:\n  \
+             --show, --open   Open the main window immediately on launch\n  \
+             -V, --version    Print version information\n  \
+             -h, --help       Print this help message",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -1232,7 +1250,7 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let open_on_launch = std::env::args().any(|a| a == "--show" || a == "--open");
+    let open_on_launch = args.iter().any(|a| a == "--show" || a == "--open");
 
     let core = start_core(None)?;
     let initial = core.snapshot();
