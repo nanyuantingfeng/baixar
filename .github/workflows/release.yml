@@ -25,10 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: macos-arm64
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: macos-x86_64
           - os: ubuntu-latest
@@ -39,7 +39,7 @@ jobs:
             artifact_name: windows-x86_64
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release version
         id: meta
@@ -192,7 +192,7 @@ jobs:
           "$hash  $zipName" | Out-File -Encoding ascii (Join-Path $distDir "checksums-${{ matrix.artifact_name }}.sha256")
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.artifact_name }}
           path: dist/*
@@ -204,7 +204,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -215,7 +215,7 @@ jobs:
           rm -f artifacts/checksums-*.sha256
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*
           generate_release_notes: true

@@ -23,8 +23,6 @@
 
 **Baixar** is a lightweight, high-performance native desktop download manager written in pure Rust with [CPUI](https://cpui.io/). It embeds both a multi-segment HTTP/HTTPS downloader and a full BitTorrent/Magnet engine inside a single native binary — no Electron runtime, no Node.js, and no external `aria2c` daemon.
 
-> **简体中文简介**：Baixar 是一款使用纯 Rust + CPUI 打造的现代 macOS Liquid Glass（液态玻璃）系统托盘下载管理器，内置多线程 HTTP/HTTPS 分片引擎与 `librqbit` BitTorrent/磁力引擎，零 Electron / Node / aria2 外部依赖。
-
 ## Highlights
 
 - **Embedded Dual Pure-Rust Engine**
@@ -33,7 +31,7 @@
   - **Smart Link & cURL Parsing**: Paste plain URLs, `magnet:` links, bare 40-char InfoHashes, or raw `curl ...` commands copied from browser DevTools.
 - **Native macOS Sequoia / Tahoe Liquid Glass UI**
   - True behind-window macOS `NSVisualEffectView` translucency across Light and Dark modes, with automatic high-contrast solid fallback when **Reduce Transparency** is enabled in macOS Accessibility.
-  - Compact `780 × 660` frameless unified transparent top navigation bar (`46px`) with floating glass tabs and real-time theme & language (中文 / English) switching.
+  - Compact `780 × 660` frameless unified transparent top navigation bar (`46px`) with floating glass tabs and real-time theme & language (Chinese / English) switching.
   - **Inline Expandable Task Details**: Click any task row to expand progress/speed/ETA telemetry, quick action pills (Open, Reveal in Finder, Copy URL, Pause/Resume/Retry), selectable paths/URLs/InfoHash, and interactive BT file selection checkboxes directly in place.
   - **Transfer Overview Dashboard**: Hero monospace metrics, Glass-in-Glass real-time speed sparkline, 16-color storage distribution mosaic, 3-tier speed limit control, and synced Tracker inventory.
 - **System Tray First**
