@@ -1,0 +1,33 @@
+[package]
+name = "baixar-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Headless pure-Rust multi-segment HTTP/HTTPS and BitTorrent download engine for Baixar"
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+directories.workspace = true
+futures-util.workspace = true
+librqbit.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+trash.workspace = true
+url.workspace = true
+uuid.workspace = true
+open.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

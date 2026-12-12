@@ -1,0 +1,14 @@
+<svg width="32" height="32" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+  <title>Baixar tray icon</title>
+  <defs>
+    <mask id="activeCut">
+      <rect width="32" height="32" fill="#FFFFFF"/>
+      <circle cx="26.0" cy="6.0" r="6.0" fill="#000000"/>
+    </mask>
+  </defs>
+  <g fill="#000000" fill-rule="evenodd" mask="url(#activeCut)">
+    <path d="M16 1.5C24.008 1.5 30.5 7.992 30.5 16S24.008 30.5 16 30.5 1.5 24.008 1.5 16 7.992 1.5 16 1.5Zm0 2.75C9.511 4.25 4.25 9.511 4.25 16S9.511 27.75 16 27.75 27.75 22.489 27.75 16 22.489 4.25 16 4.25Z"/>
+    <path d="M13.6 7.6h4.8v8.45l2.55-2.55 2.85 2.85L16 24.15l-7.8-7.8 2.85-2.85 2.55 2.55V7.6Z"/>
+  </g>
+  <circle cx="26.0" cy="6.0" r="4.0" fill="#28CE42"/>
+</svg>

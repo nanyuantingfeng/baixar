@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+crates/*/target/
+dist/
+
+# macOS & OS artifacts
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+*~
+
+# Local runtime / debug data
+*.db
+*.db-wal
+*.db-shm
+*.log

@@ -1,0 +1,22 @@
+[package]
+name = "baixar-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform system tray and macOS menu bar speedometer integration for Baixar"
+
+[dependencies]
+anyhow.workspace = true
+muda.workspace = true
+png.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+baixar-core = { path = "../baixar-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication"] }
+objc2-foundation = "0.3"

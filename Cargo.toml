@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/baixar-core",
+  "crates/baixar-tray",
+  "crates/baixar-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["nanyuantingfeng <nanyuantingfeng@aliyun.com>"]
+description = "Native pure-Rust macOS Liquid Glass system tray download manager for HTTP/HTTPS, Magnet, and BitTorrent"
+repository = "https://github.com/nanyuantingfeng/baixar"
+keywords = ["download-manager", "bittorrent", "http", "macos", "tray"]
+categories = ["network-programming", "gui"]
+
+[workspace.dependencies]
+anyhow = "1"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+cpui = "0.2"
+cpui-icons = "0.2"
+directories = "6"
+futures-util = "0.3"
+librqbit = "9"
+muda = "0.17"
+notify-rust = "4"
+open = "5"
+parking_lot = "0.12"
+png = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "http2", "charset"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+trash = "5"
+tray-icon = "0.21"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"
+strip = true
