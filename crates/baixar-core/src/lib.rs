@@ -16,7 +16,7 @@ pub use error::{CoreError, CoreResult, DownloadErrorCode};
 pub use format::{
     ByteUnitSystem, format_bytes, format_eta, format_speed, format_speed_limit, format_tray_speed,
 };
-pub use manager::{CoreHandle, open_task_file, reveal_in_file_manager, start_core};
+pub use manager::{CoreHandle, SnapshotReader, open_task_file, reveal_in_file_manager, start_core};
 pub use model::{
     AppNotification, BtExtension, CoreCommand, CoreEvent, CoreSnapshot, CreateHttpTaskRequest,
     CreateMagnetTaskRequest, CreateTorrentTaskRequest, DownloadTask, GlobalStats,

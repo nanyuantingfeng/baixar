@@ -4,6 +4,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use chrono::{Local, TimeZone};
 use cpui::Color;
 use baixar_core::{
     AppSettings, ByteUnitSystem, CoreSnapshot, DownloadTask, ParsedSourceItem, TaskStatus,
@@ -70,6 +71,8 @@ pub enum SettingsTab {
 #[derive(Debug, Clone)]
 pub struct CachedSummary {
     pub revision: u64,
+    pub tasks_structure_rev: u64,
+    pub notifications_rev: u64,
     pub unit: ByteUnitSystem,
     pub all_count: usize,
     pub active_count: usize,
@@ -86,12 +89,15 @@ pub struct CachedSummary {
     pub mosaic_bar_items: Arc<[(u64, Color)]>,
     pub mosaic_total: u64,
     pub task_ids: HashSet<String>,
+    pub notification_times: Vec<String>,
 }
 
 impl Default for CachedSummary {
     fn default() -> Self {
         Self {
             revision: 0,
+            tasks_structure_rev: 0,
+            notifications_rev: 0,
             unit: ByteUnitSystem::Decimal,
             all_count: 0,
             active_count: 0,
@@ -107,17 +113,31 @@ impl Default for CachedSummary {
             mosaic_bar_items: Arc::from([]),
             mosaic_total: 0,
             task_ids: HashSet::new(),
+            notification_times: Vec::new(),
         }
     }
 }
 
 impl CachedSummary {
+    pub fn notification_time(&self, idx: usize) -> &str {
+        self.notification_times
+            .get(idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
     pub fn sync_from(&mut self, snap: &CoreSnapshot) {
         let unit = snap.settings.general.byte_unit_system;
         if self.revision == snap.revision && self.unit == unit && self.revision != 0 {
             return;
         }
+        let structure_changed =
+            self.tasks_structure_rev != snap.tasks_structure_rev || self.revision == 0;
+        let notifications_changed =
+            self.notifications_rev != snap.notifications_rev || self.revision == 0;
         self.revision = snap.revision;
+        self.tasks_structure_rev = snap.tasks_structure_rev;
+        self.notifications_rev = snap.notifications_rev;
         self.unit = unit;
         self.all_count = snap.tasks.len();
 
@@ -126,14 +146,19 @@ impl CachedSummary {
         let mut error_count = 0usize;
         let mut total_bytes_all = 0u64;
         let mut completed_bytes = 0u64;
-        let mut sized: Vec<(String, u64, usize)> = Vec::with_capacity(snap.tasks.len().min(32));
+        // Collect lightweight `(size, idx)` pairs first so we only clone names for the top 12.
+        let mut sized: Vec<(u64, usize)> = Vec::with_capacity(snap.tasks.len().min(32));
 
-        self.task_ids.clear();
-        self.task_ids.reserve(snap.tasks.len());
+        if structure_changed {
+            self.task_ids.clear();
+            self.task_ids.reserve(snap.tasks.len());
+        }
 
         // Single pass over all tasks instead of 6 separate scans.
         for (idx, t) in snap.tasks.iter().enumerate() {
-            self.task_ids.insert(t.id.clone());
+            if structure_changed {
+                self.task_ids.insert(t.id.clone());
+            }
             let sz = t.total_bytes.max(t.downloaded_bytes);
             total_bytes_all = total_bytes_all.saturating_add(sz);
             if t.status.is_active_group() {
@@ -146,52 +171,88 @@ impl CachedSummary {
                 error_count += 1;
             }
             if sz > 0 {
-                sized.push((t.name.clone(), sz, idx));
+                sized.push((sz, idx));
             }
         }
 
-        self.active_count = active_count;
-        self.completed_count = completed_count;
-        self.error_count = error_count;
+        if structure_changed && self.task_ids.capacity() > self.task_ids.len() * 4 + 64 {
+            self.task_ids.shrink_to_fit();
+        }
+
+        if self.active_count != active_count || structure_changed {
+            self.active_count = active_count;
+            self.active_count_str = if active_count > 0 {
+                active_count.to_string()
+            } else {
+                String::new()
+            };
+        }
+        if self.completed_count != completed_count || structure_changed {
+            self.completed_count = completed_count;
+            self.completed_count_str = if completed_count > 0 {
+                completed_count.to_string()
+            } else {
+                String::new()
+            };
+        }
+        if self.error_count != error_count || structure_changed {
+            self.error_count = error_count;
+            self.error_count_str = if error_count > 0 {
+                error_count.to_string()
+            } else {
+                String::new()
+            };
+        }
+        if structure_changed {
+            self.all_count_str = self.all_count.to_string();
+        }
         self.total_bytes_all = total_bytes_all;
         self.completed_bytes = completed_bytes;
 
-        self.all_count_str = self.all_count.to_string();
-        self.active_count_str = if active_count > 0 {
-            active_count.to_string()
-        } else {
-            String::new()
-        };
-        self.completed_count_str = if completed_count > 0 {
-            completed_count.to_string()
-        } else {
-            String::new()
-        };
-        self.error_count_str = if error_count > 0 {
-            error_count.to_string()
-        } else {
-            String::new()
-        };
+        // Partial sort to top 12 in O(N) average instead of cloning N task names + full sort.
+        if sized.len() > 12 {
+            sized.select_nth_unstable_by(11, |a, b| b.0.cmp(&a.0));
+            sized.truncate(12);
+        }
+        sized.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
 
-        sized.sort_by_key(|a| std::cmp::Reverse(a.1));
-        sized.truncate(12);
-        let mosaic_total: u64 = sized.iter().map(|s| s.1).sum();
+        let mosaic_total: u64 = sized.iter().map(|s| s.0).sum();
         let bar_items: Vec<(u64, Color)> = sized
             .iter()
-            .map(|(_, bytes, idx)| (*bytes, PALETTE_16[*idx % PALETTE_16.len()]))
+            .map(|&(bytes, idx)| (bytes, PALETTE_16[idx % PALETTE_16.len()]))
             .collect();
         self.mosaic_total = mosaic_total;
         self.mosaic_bar_items = Arc::from(bar_items);
-        self.mosaic_segments = sized;
+        self.mosaic_segments.clear();
+        self.mosaic_segments.extend(
+            sized
+                .into_iter()
+                .map(|(bytes, idx)| (snap.tasks[idx].name.clone(), bytes, idx)),
+        );
+
+        if notifications_changed {
+            self.notification_times.clear();
+            self.notification_times.reserve(snap.notifications.len());
+            for item in snap.notifications.iter() {
+                let ts = Local
+                    .timestamp_millis_opt(item.created_at)
+                    .single()
+                    .map(|dt| dt.format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                self.notification_times.push(ts);
+            }
+        }
     }
 }
 
 /// Cached filtered & sorted task index list for `render_downloads`.
 ///
-/// Recomputes only when `(revision, filter, sort, search)` changes instead of every UI frame.
+/// Recomputes only when `(revision, filter, sort, search)` changes instead of every UI frame,
+/// and skips re-filtering/re-sorting on pure progress ticks when task structure is unchanged.
 #[derive(Debug, Clone, Default)]
 pub struct DownloadsViewCache {
     revision: u64,
+    tasks_structure_rev: u64,
     filter: TaskFilter,
     sort: TaskSort,
     search: String,
@@ -215,7 +276,27 @@ impl DownloadsViewCache {
         {
             return;
         }
+        let structure_same = self.revision != 0
+            && self.tasks_structure_rev == snap.tasks_structure_rev
+            && self.filter == filter
+            && self.sort == sort
+            && self.search == search;
         self.revision = snap.revision;
+
+        // Fast path: pure progress/speed tick where no task was added, removed, renamed, or
+        // changed status. Membership and `Newest`/`NameAsc` ordering are guaranteed invariant.
+        if structure_same && sort != TaskSort::SizeDesc {
+            let mut total_bytes = 0u64;
+            for &idx in &self.indices {
+                if let Some(t) = snap.tasks.get(idx) {
+                    total_bytes = total_bytes.saturating_add(t.total_bytes.max(t.downloaded_bytes));
+                }
+            }
+            self.total_visible_bytes = total_bytes;
+            return;
+        }
+
+        self.tasks_structure_rev = snap.tasks_structure_rev;
         self.filter = filter;
         self.sort = sort;
         self.search.clear();
@@ -532,5 +613,104 @@ mod tests {
         assert_eq!(cmp_ignore_case("alpha.zip", "Beta.zip"), CmpOrdering::Less);
         assert_eq!(cmp_ignore_case("Beta.zip", "beta.zip"), CmpOrdering::Equal);
         assert_eq!(cmp_ignore_case("文件A", "文件b"), CmpOrdering::Less);
+    }
+
+    #[test]
+    fn summary_and_downloads_cache_handle_progress_ticks_without_losing_accuracy() {
+        use baixar_core::{DownloadTask, GlobalStats, SpeedLimitState, TaskType, TransferStats};
+        use std::collections::HashMap;
+
+        let make_task = |id: &str, name: &str, total: u64, done: u64, created: i64| {
+            Arc::new(DownloadTask {
+                id: id.into(),
+                name: name.into(),
+                task_type: TaskType::Http,
+                status: TaskStatus::Downloading,
+                progress: if total > 0 {
+                    done as f64 / total as f64
+                } else {
+                    0.0
+                },
+                total_bytes: total,
+                downloaded_bytes: done,
+                uploaded_bytes: 0,
+                download_speed: 1000,
+                upload_speed: 0,
+                eta_seconds: 10,
+                connections: 4,
+                save_dir: "/tmp".into(),
+                filename: name.into(),
+                final_path: format!("/tmp/{name}"),
+                uris: vec![],
+                headers: HashMap::new(),
+                user_agent: None,
+                referer: None,
+                cookie: None,
+                proxy: None,
+                split: 4,
+                dl_limit: 0,
+                ul_limit: 0,
+                created_at: created,
+                updated_at: created,
+                finished_at: None,
+                error_code: None,
+                error_message: None,
+                files: vec![],
+                bt: None,
+            })
+        };
+
+        let mut tasks = Vec::new();
+        for i in 0..20u64 {
+            tasks.push(make_task(
+                &format!("t-{i}"),
+                &format!("file-{i:02}.bin"),
+                (i + 1) * 100,
+                i * 50,
+                1000 + i as i64,
+            ));
+        }
+
+        let mut snap = CoreSnapshot {
+            tasks: Arc::from(tasks.clone()),
+            stats: GlobalStats::default(),
+            speed_history: Arc::from([]),
+            transfer: TransferStats::default(),
+            settings: Arc::new(AppSettings::default()),
+            speed_limit: SpeedLimitState::default(),
+            notifications: Arc::from([]),
+            unread_notifications: 0,
+            trackers: Arc::from([]),
+            tracker_syncing: false,
+            tracker_last_sync_at: None,
+            bt_ready: true,
+            revision: 1,
+            tasks_structure_rev: 1,
+            notifications_rev: 1,
+        };
+
+        let mut summary = CachedSummary::default();
+        summary.sync_from(&snap);
+        assert_eq!(summary.all_count, 20);
+        assert_eq!(summary.task_ids.len(), 20);
+        assert_eq!(summary.mosaic_segments.len(), 12);
+        // Largest item (t-19: 2000 bytes) must be first.
+        assert_eq!(summary.mosaic_segments[0].0, "file-19.bin");
+        assert_eq!(summary.mosaic_segments[0].1, 2000);
+
+        let mut dl_cache = DownloadsViewCache::default();
+        dl_cache.sync_from(&snap, TaskFilter::All, TaskSort::Newest, "");
+        assert_eq!(dl_cache.indices.len(), 20);
+        assert_eq!(dl_cache.indices[0], 19);
+        let initial_bytes = dl_cache.total_visible_bytes;
+
+        // Pure progress tick: revision increments, tasks_structure_rev stays 1.
+        tasks[0] = make_task("t-0", "file-00.bin", 0, 500, 1000);
+        snap.tasks = Arc::from(tasks);
+        snap.revision = 2;
+
+        dl_cache.sync_from(&snap, TaskFilter::All, TaskSort::Newest, "");
+        assert_eq!(dl_cache.indices.len(), 20);
+        assert_eq!(dl_cache.total_visible_bytes, initial_bytes + 400);
     }
 }

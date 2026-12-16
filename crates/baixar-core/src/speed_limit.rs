@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Local, Timelike};
 use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::model::SpeedLimitState;
 use crate::settings::{SpeedLimitProfile, SpeedLimitReason, SpeedLimitSchedule, SpeedLimitSettings, TurtleMode};
@@ -184,20 +185,32 @@ impl BandwidthLimiter {
 
     /// Wait until `bytes` can be transferred under the active rate limit.
     pub async fn acquire(&self, bytes: usize) {
+        self.acquire_inner(bytes, None).await;
+    }
+
+    /// Wait until `bytes` can be transferred, returning `false` immediately if `cancel` triggers.
+    pub async fn acquire_cancellable(&self, bytes: usize, cancel: &CancellationToken) -> bool {
+        self.acquire_inner(bytes, Some(cancel)).await
+    }
+
+    async fn acquire_inner(&self, bytes: usize, cancel: Option<&CancellationToken>) -> bool {
         let rate = self.limit_bps.load(Ordering::Relaxed);
         if rate == 0 || bytes == 0 {
-            return;
+            return true;
         }
 
-        let need = bytes as f64;
+        let mut remaining = bytes as f64;
         loop {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return false;
+            }
             let sleep_for = {
                 let mut state = self.bucket.lock();
                 let now = Instant::now();
                 let elapsed = now.saturating_duration_since(state.last_refill).as_secs_f64();
                 let current_rate = self.limit_bps.load(Ordering::Relaxed);
                 if current_rate == 0 {
-                    return;
+                    return true;
                 }
                 let rate_f = current_rate as f64;
                 // Allow a short burst (up to 0.25s or 64 KiB) so small chunks stay smooth.
@@ -205,16 +218,24 @@ impl BandwidthLimiter {
                 state.available = (state.available + elapsed * rate_f).min(capacity);
                 state.last_refill = now;
 
-                if state.available >= need {
-                    state.available -= need;
-                    return;
+                if state.available >= remaining {
+                    state.available -= remaining;
+                    return true;
                 }
-                // Consume what we have and sleep for the deficit.
-                let deficit = need - state.available;
+                // Consume available tokens toward `remaining` so large chunks under low rates
+                // make monotonic progress instead of resetting and livelocking.
+                remaining -= state.available;
                 state.available = 0.0;
-                Duration::from_secs_f64((deficit / rate_f).clamp(0.005, 0.25))
+                Duration::from_secs_f64((remaining / rate_f).clamp(0.005, 0.25))
             };
-            tokio::time::sleep(sleep_for).await;
+            if let Some(token) = cancel {
+                tokio::select! {
+                    _ = token.cancelled() => return false,
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            } else {
+                tokio::time::sleep(sleep_for).await;
+            }
         }
     }
 }
@@ -259,5 +280,35 @@ mod tests {
         let state = compute_effective_limits_at(&settings, 1, 12 * 60);
         assert_eq!(state.effective_download, 4_000_000);
         assert_eq!(state.reason, SpeedLimitReason::Adaptive);
+    }
+
+    #[tokio::test]
+    async fn bandwidth_limiter_handles_chunks_larger_than_burst_without_livelock() {
+        // 500 KB/s => 0.25s burst is 125 KB; request 200 KB in one chunk so multiple refills are required.
+        let limiter = BandwidthLimiter::new(500_000);
+        // Drain initial tokens first.
+        limiter.acquire(200_000).await;
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(2), limiter.acquire(150_000))
+            .await
+            .expect("limiter must not livelock on chunks larger than burst window");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn bandwidth_limiter_cancels_promptly() {
+        let limiter = BandwidthLimiter::new(1024);
+        // Drain initial bucket.
+        limiter.acquire(1024).await;
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c.cancel();
+        });
+        let start = Instant::now();
+        let acquired = limiter.acquire_cancellable(100_000, &cancel).await;
+        assert!(!acquired);
+        assert!(start.elapsed() < Duration::from_millis(250));
     }
 }

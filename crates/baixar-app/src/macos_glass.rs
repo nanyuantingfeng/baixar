@@ -92,6 +92,7 @@ mod macos {
     use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use baixar_core::ThemeMode;
     use objc2::encode::{Encode, Encoding};
+    use objc2::rc::autoreleasepool;
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
 
@@ -243,7 +244,7 @@ mod macos {
         };
 
         // SAFETY: `ns_view` is a live `NSView` owned by the active winit window on the main thread.
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let ns_view: &AnyObject = appkit.ns_view.cast().as_ref();
             let ns_window: *mut AnyObject = msg_send![ns_view, window];
             let Some(ns_window) = ns_window.as_ref() else {
@@ -265,9 +266,12 @@ mod macos {
             let _: () = msg_send![ns_window, setTitlebarAppearsTransparent: Bool::YES];
             let _: () = msg_send![ns_window, setTitlebarSeparatorStyle: TITLEBAR_SEPARATOR_NONE];
 
-            // Attach NSVisualEffectView inside the window's theme frame behind winit's contentView.
+            // Attach NSVisualEffectView inside the window's theme frame behind winit's contentView,
+            // guarding against duplicate attachment if `attach` is ever invoked more than once.
             let superview: *mut AnyObject = msg_send![ns_view, superview];
-            if let Some(superview) = superview.as_ref() {
+            if let Some(superview) = superview.as_ref()
+                && !has_visual_effect_subview(superview)
+            {
                 let frame: NSRect = msg_send![ns_view, frame];
                 let alloc: *mut AnyObject = msg_send![class!(NSVisualEffectView), alloc];
                 if !alloc.is_null() {
@@ -294,9 +298,29 @@ mod macos {
                 ThemeMode::Light
             };
             apply_ns_appearance(ns_window, initial_mode);
-        }
+            true
+        })
+    }
 
-        true
+    unsafe fn has_visual_effect_subview(superview: &AnyObject) -> bool {
+        unsafe {
+            let subviews: *mut AnyObject = msg_send![superview, subviews];
+            let Some(subviews) = subviews.as_ref() else {
+                return false;
+            };
+            let count: usize = msg_send![subviews, count];
+            let effect_cls = class!(NSVisualEffectView);
+            for i in 0..count {
+                let view: *mut AnyObject = msg_send![subviews, objectAtIndex: i];
+                if let Some(v) = view.as_ref() {
+                    let is_kind: Bool = msg_send![v, isKindOfClass: effect_cls];
+                    if is_kind.as_bool() {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 
     pub fn sync_appearance(ui: &Ui<'_>, mode: ThemeMode) {
@@ -307,13 +331,13 @@ mod macos {
             return;
         };
         // SAFETY: Main-thread access to the live NSWindow obtained from the active winit view.
-        unsafe {
+        autoreleasepool(|_| unsafe {
             let ns_view: &AnyObject = appkit.ns_view.cast().as_ref();
             let ns_window: *mut AnyObject = msg_send![ns_view, window];
             if let Some(ns_window) = ns_window.as_ref() {
                 apply_ns_appearance(ns_window, mode);
             }
-        }
+        });
     }
 
     unsafe fn apply_ns_appearance(ns_window: &AnyObject, mode: ThemeMode) {

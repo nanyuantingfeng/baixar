@@ -325,6 +325,10 @@ pub struct CoreSnapshot {
     pub tracker_last_sync_at: Option<i64>,
     pub bt_ready: bool,
     pub revision: u64,
+    /// Monotonically incremented only when tasks are added, removed, reordered, renamed, or change status.
+    pub tasks_structure_rev: u64,
+    /// Monotonically incremented only when the notification list changes.
+    pub notifications_rev: u64,
 }
 
 #[derive(Debug, Clone)]

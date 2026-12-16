@@ -6,8 +6,9 @@ mod state;
 mod theme;
 mod views;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, CursorIcon, IconName, Options, Scrollbar, ToastPosition, Ui, Window};
 use baixar_core::{
@@ -39,6 +40,8 @@ use crate::views::glass::{
 const DEFAULT_SIZE: (f32, f32) = (780.0, 660.0);
 const MIN_SIZE: (f32, f32) = (780.0, 580.0);
 const TITLEBAR_HEIGHT: f32 = 46.0;
+const MAX_PENDING_TOASTS: usize = 8;
+const TRANSPARENCY_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 struct BaixarApp {
     core: CoreHandle,
@@ -64,15 +67,17 @@ struct BaixarApp {
     // Revision-cached metrics & filtered/sorted downloads index
     summary: CachedSummary,
     downloads_cache: DownloadsViewCache,
-    last_pruned_revision: u64,
+    last_pruned_structure_rev: u64,
 
     // Native window & glass flags
     native_glass_attached: bool,
+    reduced_transparency: bool,
+    last_transparency_check: Instant,
     pending_hide_main: bool,
     pending_bring_to_front: bool,
     pending_position_anchor: Option<(f64, f64)>,
     pending_open_torrent_picker: bool,
-    pending_toasts: Vec<(String, bool)>,
+    pending_toasts: VecDeque<(String, bool)>,
     last_synced_revision: u64,
     last_snapshot_theme: Option<ThemeMode>,
     last_snapshot_language: Option<Language>,
@@ -90,14 +95,25 @@ impl BaixarApp {
 
         let (ev_tx, ev_rx) = channel::<CoreEvent>();
         let mut rx = core.subscribe_events();
-        let notify_settings_handle = core.clone();
+        // Use a read-only `SnapshotReader` (no `CoreHandle` clone) so this thread never
+        // keeps `cmd_tx` or `event_tx` alive and exits promptly when core shuts down.
+        let snapshot_reader = core.snapshot_reader();
         std::thread::Builder::new()
             .name("baixar-event-bridge".to_string())
             .spawn(move || {
-                while let Ok(event) = rx.blocking_recv() {
-                    dispatch_os_notification(&event, &notify_settings_handle.snapshot());
-                    if ev_tx.send(event).is_err() {
-                        break;
+                loop {
+                    match rx.blocking_recv() {
+                        Ok(event) => {
+                            dispatch_os_notification(&event, &snapshot_reader.snapshot());
+                            if ev_tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "event bridge lagged behind core broadcast");
+                            continue;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             })
@@ -124,13 +140,15 @@ impl BaixarApp {
             settings_tab: SettingsTab::General,
             summary,
             downloads_cache: DownloadsViewCache::default(),
-            last_pruned_revision: 0,
+            last_pruned_structure_rev: 0,
             native_glass_attached: false,
+            reduced_transparency: should_reduce_transparency(),
+            last_transparency_check: Instant::now(),
             pending_hide_main: false,
             pending_bring_to_front: false,
             pending_position_anchor: None,
             pending_open_torrent_picker: false,
-            pending_toasts: Vec::new(),
+            pending_toasts: VecDeque::with_capacity(MAX_PENDING_TOASTS),
             last_synced_revision: 0,
             last_snapshot_theme: None,
             last_snapshot_language: Some(initial_language),
@@ -222,21 +240,35 @@ impl BaixarApp {
         }
     }
 
-    fn drain_core_events(&mut self) {
+    fn switch_view(&mut self, next: PanelView) {
+        if self.view == PanelView::AddTask && next != PanelView::AddTask {
+            // Release potentially multi-MB `.torrent` buffers when navigating away.
+            self.add_draft.torrent_bytes = None;
+            self.add_draft.torrent_preview = None;
+            self.add_draft.torrent_selected_files.clear();
+            self.add_draft.torrent_error = None;
+        }
+        self.view = next;
+    }
+
+    fn drain_core_events(&mut self, window_visible: bool) {
         for ev in self.core_events_rx.try_iter() {
-            match ev {
-                CoreEvent::Toast { message, is_error } => {
-                    self.pending_toasts.push((message, is_error));
-                }
-                CoreEvent::TaskCompleted { name, .. } => {
-                    self.pending_toasts
-                        .push((format!("下载完成: {name}"), false));
-                }
-                CoreEvent::TaskFailed { name, message, .. } => {
-                    self.pending_toasts
-                        .push((format!("下载失败 ({name}): {message}"), true));
-                }
+            // While hidden in the menu bar, OS notifications already report completions/failures;
+            // skip queuing UI toasts so `pending_toasts` never grows unboundedly.
+            if !window_visible {
+                continue;
             }
+            let item = match ev {
+                CoreEvent::Toast { message, is_error } => (message, is_error),
+                CoreEvent::TaskCompleted { name, .. } => (format!("下载完成: {name}"), false),
+                CoreEvent::TaskFailed { name, message, .. } => {
+                    (format!("下载失败 ({name}): {message}"), true)
+                }
+            };
+            if self.pending_toasts.len() >= MAX_PENDING_TOASTS {
+                self.pending_toasts.pop_front();
+            }
+            self.pending_toasts.push_back(item);
         }
     }
 
@@ -293,10 +325,10 @@ impl BaixarApp {
     }
 
     fn prune_stale_selections(&mut self, snap: &CoreSnapshot) {
-        if self.last_pruned_revision == snap.revision {
+        if self.last_pruned_structure_rev == snap.tasks_structure_rev {
             return;
         }
-        self.last_pruned_revision = snap.revision;
+        self.last_pruned_structure_rev = snap.tasks_structure_rev;
         if self.selected_task_ids.is_empty()
             && self.expanded_rows.is_empty()
             && self.bt_file_drafts.is_empty()
@@ -346,7 +378,8 @@ impl App for BaixarApp {
             }
         }
 
-        self.drain_core_events();
+        let main_visible = app.is_window_visible(Window::MAIN);
+        self.drain_core_events(main_visible);
         self.handle_tray_actions(app);
 
         if app.reopened() {
@@ -387,7 +420,11 @@ impl App for BaixarApp {
         let s = Strings::of(self.live_language);
         let unit = snap.settings.general.byte_unit_system;
         let dark = ui.theme().is_dark();
-        let g = GlassTokens::resolve(dark, should_reduce_transparency());
+        if self.last_transparency_check.elapsed() >= TRANSPARENCY_CHECK_INTERVAL {
+            self.reduced_transparency = should_reduce_transparency();
+            self.last_transparency_check = Instant::now();
+        }
+        let g = GlassTokens::resolve(dark, self.reduced_transparency);
 
         ui.set_toast_position(ToastPosition::BottomRight);
 
@@ -427,7 +464,7 @@ impl App for BaixarApp {
             ui.show_file_dialog("add_task_torrent_file", dlg);
         }
 
-        for (msg, is_error) in std::mem::take(&mut self.pending_toasts) {
+        while let Some((msg, is_error)) = self.pending_toasts.pop_front() {
             if is_error {
                 ui.toast(msg).danger();
             } else {
@@ -529,7 +566,7 @@ impl BaixarApp {
                             false,
                             g,
                         ) {
-                            self.view = PanelView::Downloads;
+                            self.switch_view(PanelView::Downloads);
                             self.filter = TaskFilter::All;
                         }
 
@@ -542,7 +579,7 @@ impl BaixarApp {
                             false,
                             g,
                         ) {
-                            self.view = PanelView::Downloads;
+                            self.switch_view(PanelView::Downloads);
                             self.filter = TaskFilter::Active;
                         }
 
@@ -556,7 +593,7 @@ impl BaixarApp {
                             false,
                             g,
                         ) {
-                            self.view = PanelView::Downloads;
+                            self.switch_view(PanelView::Downloads);
                             self.filter = TaskFilter::Completed;
                         }
 
@@ -569,7 +606,7 @@ impl BaixarApp {
                             self.summary.error_count > 0,
                             g,
                         ) {
-                            self.view = PanelView::Downloads;
+                            self.switch_view(PanelView::Downloads);
                             self.filter = TaskFilter::Error;
                         }
 
@@ -585,7 +622,7 @@ impl BaixarApp {
                             false,
                             g,
                         ) {
-                            self.view = PanelView::Dashboard;
+                            self.switch_view(PanelView::Dashboard);
                         }
 
                         if top_nav_item(
@@ -596,7 +633,7 @@ impl BaixarApp {
                             snap.unread_notifications > 0,
                             g,
                         ) {
-                            self.view = PanelView::Notifications;
+                            self.switch_view(PanelView::Notifications);
                         }
 
                         if top_nav_item(
@@ -611,7 +648,7 @@ impl BaixarApp {
                                 self.settings_draft =
                                     SettingsDraft::from_settings(&snap.settings);
                             }
-                            self.view = PanelView::Settings;
+                            self.switch_view(PanelView::Settings);
                         }
                     });
 
@@ -806,18 +843,8 @@ impl BaixarApp {
         g: &GlassTokens,
         s: Strings,
     ) {
-        let selected_tasks: Vec<(String, String, u64)> = snap
-            .tasks
-            .iter()
-            .filter(|t| self.selected_task_ids.contains(&t.id))
-            .map(|t| {
-                (
-                    t.id.clone(),
-                    t.name.clone(),
-                    t.total_bytes.max(t.downloaded_bytes),
-                )
-            })
-            .collect();
+        let selected_count = self.selected_task_ids.len();
+        let mut remove_id: Option<String> = None;
 
         ui.column()
             .w_fill()
@@ -833,7 +860,7 @@ impl BaixarApp {
                     ui.text(format!(
                         "{} ({})",
                         s.pick("已选任务清单", "Selected Tasks"),
-                        selected_tasks.len()
+                        selected_count
                     ))
                     .text_size(13)
                     .font_semibold()
@@ -863,8 +890,12 @@ impl BaixarApp {
                     .scrollbar(Scrollbar::Hover)
                     .gap(4)
                     .children(|ui| {
-                        for (id, name, bytes) in &selected_tasks {
-                            ui.key(id, |ui| {
+                        for task in snap.tasks.iter() {
+                            if !self.selected_task_ids.contains(&task.id) {
+                                continue;
+                            }
+                            let bytes = task.total_bytes.max(task.downloaded_bytes);
+                            ui.key(&task.id, |ui| {
                                 ui.row()
                                     .w_fill()
                                     .px(8)
@@ -874,23 +905,30 @@ impl BaixarApp {
                                     .rounded(7)
                                     .hover(|st| st.bg(g.capsule_hover_bg))
                                     .children(|ui| {
-                                        ui.text(name)
+                                        ui.text(&task.name)
                                             .text_size(12.5)
                                             .text_color(g.text)
                                             .truncate();
                                         ui.spacer();
-                                        ui.text(format_bytes(*bytes, unit))
+                                        ui.text(format_bytes(bytes, unit))
                                             .text_size(11.5)
                                             .text_color(g.text_muted);
                                         if mini_icon_btn(ui, IconName::Close, Some(g.text_muted), g)
                                         {
-                                            self.selected_task_ids.remove(id);
+                                            remove_id = Some(task.id.clone());
                                         }
                                     });
                             });
                         }
                     });
             });
+
+        if let Some(id) = remove_id {
+            self.selected_task_ids.remove(&id);
+            if self.selected_task_ids.is_empty() {
+                self.selection_drawer_open = false;
+            }
+        }
     }
 
     fn render_bottom_bar(
@@ -1552,7 +1590,39 @@ mod tests {
             }
         }
 
-        core.send(CoreCommand::Shutdown);
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        core.shutdown_and_wait(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn hidden_window_does_not_accumulate_pending_toasts_and_visible_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_core(Some(dir.path().to_path_buf())).unwrap();
+        let mut app = BaixarApp::new(core.clone(), false);
+
+        // Trigger many toast events via invalid empty-URL AddHttp commands.
+        for _ in 0..32 {
+            core.send(CoreCommand::AddHttp(baixar_core::CreateHttpTaskRequest {
+                url: String::new(),
+                ..Default::default()
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+
+        // While hidden, draining must discard UI toasts so memory never grows unboundedly.
+        app.drain_core_events(false);
+        assert!(app.pending_toasts.is_empty());
+
+        // While visible, pending toasts must stay capped at MAX_PENDING_TOASTS.
+        for _ in 0..32 {
+            core.send(CoreCommand::AddHttp(baixar_core::CreateHttpTaskRequest {
+                url: String::new(),
+                ..Default::default()
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        app.drain_core_events(true);
+        assert!(app.pending_toasts.len() <= MAX_PENDING_TOASTS);
+
+        core.shutdown_and_wait(Duration::from_secs(2));
     }
 }

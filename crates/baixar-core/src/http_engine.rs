@@ -54,6 +54,14 @@ struct PartStateFile {
     segments: Vec<SegmentCheckpoint>,
 }
 
+#[derive(Serialize)]
+struct PartStateRef<'a> {
+    url: &'a str,
+    total_bytes: u64,
+    etag: Option<&'a str>,
+    segments: &'a [SegmentCheckpoint],
+}
+
 /// Live atomic metrics shared between active HTTP download workers and the coordinator.
 pub struct HttpProgressTracker {
     pub total_bytes: AtomicU64,
@@ -403,19 +411,21 @@ async fn run_segmented_download(
     tracker: Arc<HttpProgressTracker>,
     cancel: CancellationToken,
 ) -> CoreResult<HttpDownloadOutcome> {
-    let mut part_state = load_resumable_state(state_path, staging_path, probe).unwrap_or_else(|| {
-        let split_count = compute_split_count(
-            probe.total_bytes,
-            requested_split.max(1),
-            download_cfg.min_split_size,
-        );
-        PartStateFile {
-            url: probe.final_url.clone(),
-            total_bytes: probe.total_bytes,
-            etag: probe.etag.clone(),
-            segments: make_segments(probe.total_bytes, split_count),
-        }
-    });
+    let mut part_state = load_resumable_state_async(state_path, staging_path, probe)
+        .await
+        .unwrap_or_else(|| {
+            let split_count = compute_split_count(
+                probe.total_bytes,
+                requested_split.max(1),
+                download_cfg.min_split_size,
+            );
+            PartStateFile {
+                url: probe.final_url.clone(),
+                total_bytes: probe.total_bytes,
+                etag: probe.etag.clone(),
+                segments: make_segments(probe.total_bytes, split_count),
+            }
+        });
 
     // Ensure staging file exists and has the target length.
     let file = tokio::fs::OpenOptions::new()
@@ -458,35 +468,35 @@ async fn run_segmented_download(
             // Skip immediate t=0 tick since initial part state was just persisted above.
             interval.tick().await;
             let mut last_saved_total = initial_downloaded;
+            let mut segments_buf: Vec<SegmentCheckpoint> = ranges
+                .iter()
+                .map(|&(start, end)| SegmentCheckpoint {
+                    start,
+                    end,
+                    downloaded: 0,
+                })
+                .collect();
             loop {
                 tokio::select! {
                     _ = token.cancelled() => break,
                     _ = interval.tick() => {
                         let mut cur_total = 0u64;
-                        let segments: Vec<SegmentCheckpoint> = ranges
-                            .iter()
-                            .zip(progress_arcs.iter())
-                            .map(|(&(start, end), done)| {
-                                let d = done.load(Ordering::Relaxed);
-                                cur_total = cur_total.saturating_add(d);
-                                SegmentCheckpoint {
-                                    start,
-                                    end,
-                                    downloaded: d,
-                                }
-                            })
-                            .collect();
+                        for (seg, done) in segments_buf.iter_mut().zip(progress_arcs.iter()) {
+                            let d = done.load(Ordering::Relaxed);
+                            seg.downloaded = d;
+                            cur_total = cur_total.saturating_add(d);
+                        }
                         if cur_total == last_saved_total {
                             continue;
                         }
                         last_saved_total = cur_total;
-                        let snapshot = PartStateFile {
-                            url: url.clone(),
+                        let snapshot = PartStateRef {
+                            url: &url,
                             total_bytes,
-                            etag: etag.clone(),
-                            segments,
+                            etag: etag.as_deref(),
+                            segments: &segments_buf,
                         };
-                        let _ = save_part_state_async(&state_path, &snapshot).await;
+                        let _ = save_part_state_ref_async(&state_path, &snapshot).await;
                     }
                 }
             }
@@ -494,7 +504,7 @@ async fn run_segmented_download(
     };
 
     let worker_cancel = cancel.child_token();
-    let mut handles = Vec::new();
+    let mut join_set = tokio::task::JoinSet::new();
     for (idx, seg) in part_state.segments.iter().enumerate() {
         let seg_len = seg.end - seg.start + 1;
         if seg.downloaded >= seg_len {
@@ -514,7 +524,7 @@ async fn run_segmented_download(
         let max_tries = download_cfg.max_tries;
         let retry_wait_secs = download_cfg.retry_wait_secs;
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             download_segment_with_retry(
                 client,
                 url,
@@ -531,12 +541,12 @@ async fn run_segmented_download(
                 retry_wait_secs,
             )
             .await
-        }));
+        });
     }
 
     let mut first_error: Option<CoreError> = None;
-    for handle in handles {
-        match handle.await {
+    while let Some(res) = join_set.join_next().await {
+        match res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 if first_error.is_none() {
@@ -747,9 +757,15 @@ async fn download_segment_once(
             continue;
         }
 
-        global_limiter.acquire(take).await;
-        if let Some(lim) = task_limiter {
-            lim.acquire(take).await;
+        if !global_limiter.acquire_cancellable(take, cancel).await {
+            file.flush().await?;
+            return Ok(());
+        }
+        if let Some(lim) = task_limiter
+            && !lim.acquire_cancellable(take, cancel).await
+        {
+            file.flush().await?;
+            return Ok(());
         }
 
         file.write_all(&chunk[..take]).await.map_err(classify_io_error)?;
@@ -805,7 +821,17 @@ async fn run_single_stream_download(
                 if !is_retryable_error(&err) || attempt >= download_cfg.max_tries {
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Ok(HttpDownloadOutcome::Paused {
+                            final_path: final_path.to_path_buf(),
+                            filename: filename.to_string(),
+                            total_bytes: tracker.total_bytes.load(Ordering::Relaxed),
+                            downloaded_bytes: 0,
+                        });
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)) => {}
+                }
                 continue;
             }
             Err(e) => {
@@ -815,7 +841,17 @@ async fn run_single_stream_download(
                 if !is_retryable_error(&err) || attempt >= download_cfg.max_tries {
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Ok(HttpDownloadOutcome::Paused {
+                            final_path: final_path.to_path_buf(),
+                            filename: filename.to_string(),
+                            total_bytes: tracker.total_bytes.load(Ordering::Relaxed),
+                            downloaded_bytes: 0,
+                        });
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)) => {}
+                }
                 continue;
             }
         };
@@ -850,9 +886,27 @@ async fn run_single_stream_download(
                     if chunk.is_empty() {
                         continue;
                     }
-                    global_limiter.acquire(chunk.len()).await;
-                    if let Some(lim) = &task_limiter {
-                        lim.acquire(chunk.len()).await;
+                    if !global_limiter.acquire_cancellable(chunk.len(), &cancel).await {
+                        let _ = file.flush().await;
+                        tracker.active_connections.store(0, Ordering::Relaxed);
+                        return Ok(HttpDownloadOutcome::Paused {
+                            final_path: final_path.to_path_buf(),
+                            filename: filename.to_string(),
+                            total_bytes: tracker.total_bytes.load(Ordering::Relaxed),
+                            downloaded_bytes: downloaded,
+                        });
+                    }
+                    if let Some(lim) = &task_limiter
+                        && !lim.acquire_cancellable(chunk.len(), &cancel).await
+                    {
+                        let _ = file.flush().await;
+                        tracker.active_connections.store(0, Ordering::Relaxed);
+                        return Ok(HttpDownloadOutcome::Paused {
+                            final_path: final_path.to_path_buf(),
+                            filename: filename.to_string(),
+                            total_bytes: tracker.total_bytes.load(Ordering::Relaxed),
+                            downloaded_bytes: downloaded,
+                        });
                     }
                     file.write_all(&chunk).await.map_err(classify_io_error)?;
                     downloaded += chunk.len() as u64;
@@ -875,7 +929,17 @@ async fn run_single_stream_download(
             if !is_retryable_error(&err) || attempt >= download_cfg.max_tries {
                 return Err(err);
             }
-            tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    return Ok(HttpDownloadOutcome::Paused {
+                        final_path: final_path.to_path_buf(),
+                        filename: filename.to_string(),
+                        total_bytes: tracker.total_bytes.load(Ordering::Relaxed),
+                        downloaded_bytes: downloaded,
+                    });
+                }
+                _ = tokio::time::sleep(Duration::from_secs(download_cfg.retry_wait_secs)) => {}
+            }
             continue;
         }
 
@@ -929,15 +993,15 @@ fn make_segments(total_bytes: u64, split: u32) -> Vec<SegmentCheckpoint> {
     segments
 }
 
-fn load_resumable_state(
+async fn load_resumable_state_async(
     state_path: &Path,
     staging_path: &Path,
     probe: &HttpProbeResult,
 ) -> Option<PartStateFile> {
-    if !state_path.exists() || !staging_path.exists() {
+    let raw = tokio::fs::read_to_string(state_path).await.ok()?;
+    if tokio::fs::metadata(staging_path).await.is_err() {
         return None;
     }
-    let raw = std::fs::read_to_string(state_path).ok()?;
     let state: PartStateFile = serde_json::from_str(&raw).ok()?;
     if state.total_bytes != probe.total_bytes || state.segments.is_empty() {
         return None;
@@ -952,6 +1016,16 @@ fn load_resumable_state(
 }
 
 async fn save_part_state_async(state_path: &Path, state: &PartStateFile) -> CoreResult<()> {
+    let state_ref = PartStateRef {
+        url: &state.url,
+        total_bytes: state.total_bytes,
+        etag: state.etag.as_deref(),
+        segments: &state.segments,
+    };
+    save_part_state_ref_async(state_path, &state_ref).await
+}
+
+async fn save_part_state_ref_async(state_path: &Path, state: &PartStateRef<'_>) -> CoreResult<()> {
     let json = serde_json::to_vec(state)?;
     let tmp = state_path.with_extension("json.tmp");
     tokio::fs::write(&tmp, json).await?;

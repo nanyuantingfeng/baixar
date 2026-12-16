@@ -28,7 +28,7 @@ use crate::model::{
 };
 use crate::sanitize::{incomplete_path, part_state_path, sanitize_filename};
 use crate::settings::{
-    AppSettings, FileDeletionMode, SettingsStore, default_data_dir,
+    AppSettings, FileDeletionMode, SettingsStore, TurtleMode, default_data_dir,
 };
 use crate::speed_limit::{BandwidthLimiter, compute_effective_limits_now};
 use crate::tracker::sync_tracker_lists;
@@ -40,13 +40,27 @@ const IDLE_TICK_MS: u64 = 2500;
 
 type WakeCallback = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 type ShutdownSignal = Arc<(Mutex<bool>, Condvar)>;
+type SharedEventTx = Arc<RwLock<Option<broadcast::Sender<CoreEvent>>>>;
+
+/// Lightweight read-only snapshot handle that does not own command or event senders,
+/// preventing reference cycles in background observer threads.
+#[derive(Clone)]
+pub struct SnapshotReader {
+    snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
+}
+
+impl SnapshotReader {
+    pub fn snapshot(&self) -> Arc<CoreSnapshot> {
+        self.snapshot.read().clone()
+    }
+}
 
 /// Thread-safe handle held by UI and Tray layers to query snapshots and dispatch commands.
 #[derive(Clone)]
 pub struct CoreHandle {
     cmd_tx: mpsc::UnboundedSender<CoreCommand>,
     snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
-    event_tx: broadcast::Sender<CoreEvent>,
+    event_tx: SharedEventTx,
     wake_cb: WakeCallback,
     shutdown_done: ShutdownSignal,
     data_dir: PathBuf,
@@ -71,8 +85,20 @@ impl CoreHandle {
         self.snapshot.read().clone()
     }
 
+    pub fn snapshot_reader(&self) -> SnapshotReader {
+        SnapshotReader {
+            snapshot: self.snapshot.clone(),
+        }
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
-        self.event_tx.subscribe()
+        if let Some(tx) = self.event_tx.read().as_ref() {
+            tx.subscribe()
+        } else {
+            let (tx, rx) = broadcast::channel(1);
+            drop(tx);
+            rx
+        }
     }
 
     /// Register a wake callback (e.g., `cpui::Waker::wake`) invoked whenever snapshot changes.
@@ -155,13 +181,14 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
     let unread_notifications = notifications.iter().filter(|n| !n.read).count();
 
     let task_arcs: Vec<Arc<DownloadTask>> = tasks.into_iter().map(Arc::new).collect();
+    let initial_tasks_slice: Arc<[Arc<DownloadTask>]> = Arc::from(task_arcs.as_slice());
     let settings_arc = Arc::new(settings.clone());
     let notifications_arc: Arc<[AppNotification]> = Arc::from(notifications.as_slice());
     let trackers_arc: Arc<[TrackerEntry]> = Arc::from(trackers.as_slice());
     let empty_history: Arc<[SpeedPoint]> = Arc::from([]);
 
     let initial_snapshot = Arc::new(CoreSnapshot {
-        tasks: Arc::from(task_arcs.as_slice()),
+        tasks: initial_tasks_slice.clone(),
         stats: initial_stats,
         speed_history: empty_history.clone(),
         transfer,
@@ -174,11 +201,14 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
         tracker_last_sync_at,
         bt_ready: false,
         revision: 1,
+        tasks_structure_rev: 1,
+        notifications_rev: 1,
     });
 
     let snapshot = Arc::new(RwLock::new(initial_snapshot));
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, _) = broadcast::channel(128);
+    let (raw_event_tx, _) = broadcast::channel(128);
+    let event_tx: SharedEventTx = Arc::new(RwLock::new(Some(raw_event_tx)));
     let wake_cb: WakeCallback = Arc::new(RwLock::new(None));
     let shutdown_done: ShutdownSignal = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -208,6 +238,8 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
                     settings,
                     settings_arc,
                     task_arcs,
+                    initial_tasks_slice,
+                    initial_stats,
                     transfer,
                     notifications,
                     notifications_arc,
@@ -239,6 +271,10 @@ struct CoreRunner {
     shared_http_client: Option<Client>,
     tasks: HashMap<String, Arc<DownloadTask>>,
     task_order: Vec<String>,
+    cached_tasks_arc: Arc<[Arc<DownloadTask>]>,
+    cached_stats: GlobalStats,
+    tasks_dirty: bool,
+    tasks_structure_rev: u64,
     rqbit_to_task: HashMap<usize, String>,
     infohash_to_task: HashMap<String, String>,
     bt_known_states: HashMap<usize, BtKnownState>,
@@ -255,12 +291,13 @@ struct CoreRunner {
     pending_db_ul_delta: u64,
     notifications: Vec<AppNotification>,
     cached_notifications_arc: Arc<[AppNotification]>,
+    notifications_rev: u64,
     trackers: Vec<TrackerEntry>,
     cached_trackers_arc: Arc<[TrackerEntry]>,
     tracker_syncing: bool,
     tracker_last_sync_at: Option<i64>,
     snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
-    event_tx: broadcast::Sender<CoreEvent>,
+    event_tx: SharedEventTx,
     wake_cb: WakeCallback,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     internal_rx: Option<mpsc::UnboundedReceiver<InternalEvent>>,
@@ -272,6 +309,13 @@ struct CoreRunner {
     last_bt_bytes: HashMap<String, (u64, u64)>,
 }
 
+impl Drop for CoreRunner {
+    fn drop(&mut self) {
+        *self.event_tx.write() = None;
+        *self.wake_cb.write() = None;
+    }
+}
+
 impl CoreRunner {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -281,6 +325,8 @@ impl CoreRunner {
         settings: AppSettings,
         cached_settings_arc: Arc<AppSettings>,
         initial_tasks: Vec<Arc<DownloadTask>>,
+        cached_tasks_arc: Arc<[Arc<DownloadTask>]>,
+        cached_stats: GlobalStats,
         transfer: TransferStats,
         notifications: Vec<AppNotification>,
         cached_notifications_arc: Arc<[AppNotification]>,
@@ -290,7 +336,7 @@ impl CoreRunner {
         tracker_last_sync_at: Option<i64>,
         speed_limit: SpeedLimitState,
         snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
-        event_tx: broadcast::Sender<CoreEvent>,
+        event_tx: SharedEventTx,
         wake_cb: WakeCallback,
     ) -> Self {
         let mut tasks = HashMap::with_capacity(initial_tasks.len());
@@ -322,6 +368,10 @@ impl CoreRunner {
             shared_http_client: None,
             tasks,
             task_order,
+            cached_tasks_arc,
+            cached_stats,
+            tasks_dirty: false,
+            tasks_structure_rev: 1,
             rqbit_to_task: HashMap::new(),
             infohash_to_task,
             bt_known_states: HashMap::new(),
@@ -338,6 +388,7 @@ impl CoreRunner {
             pending_db_ul_delta: 0,
             notifications,
             cached_notifications_arc,
+            notifications_rev: 1,
             trackers,
             cached_trackers_arc,
             tracker_syncing: false,
@@ -356,6 +407,21 @@ impl CoreRunner {
         }
     }
 
+    fn mark_tasks_mutated(&mut self) {
+        self.tasks_dirty = true;
+    }
+
+    fn mark_tasks_structure_changed(&mut self) {
+        self.tasks_dirty = true;
+        self.tasks_structure_rev = self.tasks_structure_rev.wrapping_add(1);
+    }
+
+    fn emit_event(&self, event: CoreEvent) {
+        if let Some(tx) = self.event_tx.read().as_ref() {
+            let _ = tx.send(event);
+        }
+    }
+
     fn is_active_loop(&self) -> bool {
         if !self.active_http.is_empty() || !self.dirty_tasks.is_empty() {
             return true;
@@ -371,10 +437,15 @@ impl CoreRunner {
             return true;
         }
         if self.bt_has_torrents
-            && self
-                .tasks
-                .values()
-                .any(|t| t.task_type.is_bt() && t.status.is_running())
+            && self.tasks.values().any(|t| {
+                t.task_type.is_bt()
+                    && matches!(
+                        t.status,
+                        TaskStatus::FetchingMetadata
+                            | TaskStatus::Downloading
+                            | TaskStatus::Finalizing
+                    )
+            })
         {
             return true;
         }
@@ -411,6 +482,7 @@ impl CoreRunner {
 
     fn refresh_notifications_cache(&mut self) {
         self.cached_notifications_arc = Arc::from(self.notifications.as_slice());
+        self.notifications_rev = self.notifications_rev.wrapping_add(1);
     }
 
     fn refresh_trackers_cache(&mut self) {
@@ -466,31 +538,35 @@ impl CoreRunner {
 
         loop {
             tokio::select! {
-                Some(cmd) = cmd_rx.recv() => {
-                    if matches!(cmd, CoreCommand::Shutdown) {
-                        self.handle_shutdown().await;
-                        break;
-                    }
-                    self.handle_command(cmd).await;
-                    self.schedule_queued_http();
-                    self.publish_snapshot();
-                    // Snap immediately to active cadence when work starts.
-                    if self.is_active_loop() {
-                        sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVE_TICK_MS));
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(CoreCommand::Shutdown) => {
+                            self.handle_shutdown().await;
+                            break;
+                        }
+                        Some(cmd) => {
+                            self.handle_command(cmd).await;
+                            self.schedule_queued_http();
+                            self.publish_snapshot(None);
+                            // Snap immediately to active cadence when work starts.
+                            if self.is_active_loop() {
+                                sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVE_TICK_MS));
+                            }
+                        }
                     }
                 }
                 Some(ev) = internal_rx.recv() => {
                     self.handle_internal(ev).await;
                     self.schedule_queued_http();
-                    self.publish_snapshot();
+                    self.publish_snapshot(None);
                     if self.is_active_loop() {
                         sleep.as_mut().reset(tokio::time::Instant::now() + Duration::from_millis(ACTIVE_TICK_MS));
                     }
                 }
                 _ = &mut sleep => {
-                    let changed = self.on_tick().await;
+                    let (changed, stats) = self.on_tick().await;
                     if changed {
-                        self.publish_snapshot();
+                        self.publish_snapshot(stats);
                     }
                     sleep.as_mut().reset(tokio::time::Instant::now() + self.next_tick_delay());
                 }
@@ -539,14 +615,18 @@ impl CoreRunner {
                     .filter(|t| t.status.is_stopped_group())
                     .map(|t| t.id.clone())
                     .collect();
-                for id in &ids {
-                    self.remove_bt_if_present(id, false).await;
-                    if let Some(removed) = self.tasks.remove(id) {
-                        self.unindex_bt_task(&removed);
+                if !ids.is_empty() {
+                    for id in &ids {
+                        self.remove_bt_if_present(id, false).await;
+                        if let Some(removed) = self.tasks.remove(id) {
+                            self.purge_task_tracking(id, &removed);
+                        }
                     }
+                    self.task_order.retain(|id| self.tasks.contains_key(id));
+                    self.shrink_tracking_maps();
+                    self.mark_tasks_structure_changed();
+                    let _ = self.db.delete_tasks(&ids);
                 }
-                self.task_order.retain(|id| self.tasks.contains_key(id));
-                let _ = self.db.delete_tasks(&ids);
             }
             CoreCommand::UpdateBtSelectedFiles { id, selected_files } => {
                 self.cmd_update_bt_selected_files(&id, selected_files).await;
@@ -668,6 +748,7 @@ impl CoreRunner {
         let _ = self.db.upsert_task(&task);
         self.task_order.insert(0, id.clone());
         self.tasks.insert(id, Arc::new(task));
+        self.mark_tasks_structure_changed();
     }
 
     async fn cmd_add_magnet(&mut self, req: CreateMagnetTaskRequest) {
@@ -806,6 +887,7 @@ impl CoreRunner {
                 self.bt_has_torrents = true;
                 let task_ref = task_arc.clone();
                 self.update_bt_known_state(snap.rqbit_id, &task_ref);
+                self.mark_tasks_structure_changed();
             }
             return;
         }
@@ -883,6 +965,7 @@ impl CoreRunner {
         self.update_bt_known_state(snap.rqbit_id, &task_arc);
         self.task_order.insert(0, id.clone());
         self.tasks.insert(id, task_arc);
+        self.mark_tasks_structure_changed();
     }
 
     async fn cmd_pause_task(&mut self, id: &str) {
@@ -896,6 +979,7 @@ impl CoreRunner {
                 task.connections = 0;
                 task.updated_at = Utc::now().timestamp_millis();
                 let _ = self.db.upsert_task(task);
+                self.mark_tasks_structure_changed();
             }
             return;
         }
@@ -910,6 +994,7 @@ impl CoreRunner {
                 task.status = TaskStatus::Paused;
                 task.updated_at = Utc::now().timestamp_millis();
                 let _ = self.db.upsert_task(task);
+                self.mark_tasks_structure_changed();
             }
             return;
         }
@@ -934,6 +1019,8 @@ impl CoreRunner {
                 task.updated_at = Utc::now().timestamp_millis();
                 let _ = self.db.upsert_task(task);
                 self.bt_known_states.remove(&rqbit_id);
+                self.bt_seeding_started.remove(id);
+                self.mark_tasks_structure_changed();
             }
         }
     }
@@ -958,7 +1045,9 @@ impl CoreRunner {
             task.finished_at.get_or_insert(now);
             task.updated_at = now;
             let _ = self.db.upsert_task(task);
+            self.mark_tasks_structure_changed();
         }
+        self.bt_seeding_started.remove(id);
         if let Some(rid) = rqbit_id {
             self.bt_known_states.remove(&rid);
         }
@@ -979,6 +1068,7 @@ impl CoreRunner {
                 task.error_message = None;
                 task.updated_at = Utc::now().timestamp_millis();
                 let _ = self.db.upsert_task(task);
+                self.mark_tasks_structure_changed();
             }
             return;
         }
@@ -999,6 +1089,7 @@ impl CoreRunner {
                 let _ = self.db.upsert_task(task);
                 self.bt_known_states.remove(&rqbit_id);
                 self.bt_has_torrents = true;
+                self.mark_tasks_structure_changed();
             }
             return;
         }
@@ -1031,6 +1122,7 @@ impl CoreRunner {
                         self.infohash_to_task.insert(hash_lower, id.to_string());
                         self.bt_has_torrents = true;
                         self.update_bt_known_state(snap.rqbit_id, &task_ref);
+                        self.mark_tasks_structure_changed();
                     }
                 }
                 Err(err) => self.emit_toast(format!("恢复种子失败: {err}"), true),
@@ -1053,6 +1145,7 @@ impl CoreRunner {
                         self.infohash_to_task.insert(hash_lower, id.to_string());
                         self.bt_has_torrents = true;
                         self.update_bt_known_state(snap.rqbit_id, &task_ref);
+                        self.mark_tasks_structure_changed();
                     }
                 }
                 Err(err) => self.emit_toast(format!("恢复磁力失败: {err}"), true),
@@ -1069,6 +1162,7 @@ impl CoreRunner {
                 task.status = TaskStatus::Queued;
                 task.updated_at = Utc::now().timestamp_millis();
                 let _ = self.db.upsert_task(task);
+                self.mark_tasks_structure_changed();
                 return;
             }
         }
@@ -1081,23 +1175,61 @@ impl CoreRunner {
         }
         self.remove_bt_if_present(id, delete_files).await;
         if let Some(task) = self.tasks.remove(id) {
-            self.unindex_bt_task(&task);
             if delete_files && task.task_type == TaskType::Http {
                 cleanup_http_files(&task, self.settings.general.file_deletion_mode);
             }
-            if let Some(meta_path) = task
-                .bt
-                .as_ref()
-                .and_then(|b| b.torrent_meta_path.as_deref())
-            {
-                let _ = std::fs::remove_file(meta_path);
-            }
+            self.purge_task_tracking(id, &task);
+            self.task_order.retain(|tid| tid != id);
+            self.mark_tasks_structure_changed();
+            let _ = self.db.delete_task(id);
+        } else {
+            self.dirty_tasks.remove(id);
+            self.bt_completed_notified.remove(id);
+            self.bt_seeding_started.remove(id);
+            self.last_bt_bytes.remove(id);
         }
-        self.task_order.retain(|tid| tid != id);
+    }
+
+    fn purge_task_tracking(&mut self, id: &str, task: &DownloadTask) {
+        self.unindex_bt_task(task);
+        if let Some(meta_path) = task
+            .bt
+            .as_ref()
+            .and_then(|b| b.torrent_meta_path.as_deref())
+        {
+            let _ = std::fs::remove_file(meta_path);
+        }
+        self.dirty_tasks.remove(id);
         self.bt_completed_notified.remove(id);
         self.bt_seeding_started.remove(id);
         self.last_bt_bytes.remove(id);
-        let _ = self.db.delete_task(id);
+    }
+
+    fn shrink_tracking_maps(&mut self) {
+        if self.tasks.capacity() > self.tasks.len() * 4 + 64 {
+            self.tasks.shrink_to_fit();
+        }
+        if self.task_order.capacity() > self.task_order.len() * 4 + 64 {
+            self.task_order.shrink_to_fit();
+        }
+        if self.bt_completed_notified.capacity() > self.bt_completed_notified.len() * 4 + 64 {
+            self.bt_completed_notified.shrink_to_fit();
+        }
+        if self.bt_seeding_started.capacity() > self.bt_seeding_started.len() * 4 + 64 {
+            self.bt_seeding_started.shrink_to_fit();
+        }
+        if self.last_bt_bytes.capacity() > self.last_bt_bytes.len() * 4 + 64 {
+            self.last_bt_bytes.shrink_to_fit();
+        }
+        if self.rqbit_to_task.capacity() > self.rqbit_to_task.len() * 4 + 64 {
+            self.rqbit_to_task.shrink_to_fit();
+        }
+        if self.infohash_to_task.capacity() > self.infohash_to_task.len() * 4 + 64 {
+            self.infohash_to_task.shrink_to_fit();
+        }
+        if self.bt_known_states.capacity() > self.bt_known_states.len() * 4 + 64 {
+            self.bt_known_states.shrink_to_fit();
+        }
     }
 
     fn unindex_bt_task(&mut self, task: &DownloadTask) {
@@ -1181,6 +1313,7 @@ impl CoreRunner {
             }
             let _ = self.db.upsert_task(task);
             self.bt_known_states.remove(&rqbit_id);
+            self.mark_tasks_mutated();
         }
     }
 
@@ -1217,6 +1350,7 @@ impl CoreRunner {
             task.error_code = Some(DownloadErrorCode::DlInvalidInput);
             task.error_message = Some("Missing download URL".to_string());
             let _ = self.db.upsert_task(task);
+            self.mark_tasks_structure_changed();
             return;
         };
 
@@ -1226,7 +1360,6 @@ impl CoreRunner {
         task.error_message = None;
         task.updated_at = now;
         let _ = self.db.upsert_task(task);
-
         let existing_final = {
             let fp = PathBuf::from(&task.final_path);
             if incomplete_path(&fp).exists() || part_state_path(&fp).exists() {
@@ -1255,12 +1388,14 @@ impl CoreRunner {
             task.downloaded_bytes,
         ));
         let cancel = CancellationToken::new();
+        let initial_bytes = task.downloaded_bytes;
+        self.mark_tasks_structure_changed();
         self.active_http.insert(
             id.to_string(),
             ActiveHttpRuntime {
                 cancel: cancel.clone(),
                 tracker: tracker.clone(),
-                last_bytes: task.downloaded_bytes,
+                last_bytes: initial_bytes,
                 last_sample: Instant::now(),
                 smoothed_speed: 0.0,
             },
@@ -1309,6 +1444,7 @@ impl CoreRunner {
                 total_bytes,
             } => {
                 if let Some(task_arc) = self.tasks.get_mut(&task_id) {
+                    let name_changed = task_arc.name != filename;
                     let task = Arc::make_mut(task_arc);
                     task.name = filename.clone();
                     task.filename = filename.clone();
@@ -1320,6 +1456,11 @@ impl CoreRunner {
                     }
                     task.updated_at = Utc::now().timestamp_millis();
                     let _ = self.db.upsert_task(task);
+                    if name_changed {
+                        self.mark_tasks_structure_changed();
+                    } else {
+                        self.mark_tasks_mutated();
+                    }
                 }
             }
             InternalEvent::HttpFinished { task_id, result } => {
@@ -1357,6 +1498,8 @@ impl CoreRunner {
                                 first.completed_bytes = total_bytes;
                             }
                             let _ = self.db.upsert_task(task);
+                            self.dirty_tasks.remove(&task_id);
+                            self.mark_tasks_structure_changed();
                         }
                         if transfer_delta > 0 {
                             self.record_transfer_delta(transfer_delta, 0);
@@ -1367,7 +1510,7 @@ impl CoreRunner {
                             task_name.clone(),
                             Some(task_id.clone()),
                         );
-                        let _ = self.event_tx.send(CoreEvent::TaskCompleted {
+                        self.emit_event(CoreEvent::TaskCompleted {
                             task_id,
                             name: task_name,
                             final_path: final_path_str,
@@ -1401,6 +1544,8 @@ impl CoreRunner {
                                 first.completed_bytes = downloaded_bytes;
                             }
                             let _ = self.db.upsert_task(task);
+                            self.dirty_tasks.remove(&task_id);
+                            self.mark_tasks_structure_changed();
                         }
                     }
                     Err(err) => {
@@ -1420,6 +1565,8 @@ impl CoreRunner {
                             task.error_message = Some(message.clone());
                             task.updated_at = now;
                             let _ = self.db.upsert_task(task);
+                            self.dirty_tasks.remove(&task_id);
+                            self.mark_tasks_structure_changed();
                         }
                         self.push_notification(
                             NotificationKind::TaskError,
@@ -1427,7 +1574,7 @@ impl CoreRunner {
                             message.clone(),
                             Some(task_id.clone()),
                         );
-                        let _ = self.event_tx.send(CoreEvent::TaskFailed {
+                        self.emit_event(CoreEvent::TaskFailed {
                             task_id,
                             name: task_name,
                             message,
@@ -1467,15 +1614,19 @@ impl CoreRunner {
         }
     }
 
-    async fn on_tick(&mut self) -> bool {
+    async fn on_tick(&mut self) -> (bool, Option<GlobalStats>) {
         let mut changed = false;
 
-        // 1. Re-evaluate speed limit schedule & adaptive rules.
-        let new_limit = compute_effective_limits_now(&self.settings.speed_limit);
-        if new_limit != self.speed_limit {
-            self.speed_limit = new_limit;
-            self.apply_limits_to_engines();
-            changed = true;
+        // 1. Re-evaluate speed limit schedule only when Auto + Schedule is active (avoids `Local::now()` every tick).
+        if self.settings.speed_limit.turtle == TurtleMode::Auto
+            && self.settings.speed_limit.schedule.enabled
+        {
+            let new_limit = compute_effective_limits_now(&self.settings.speed_limit);
+            if new_limit != self.speed_limit {
+                self.speed_limit = new_limit;
+                self.apply_limits_to_engines();
+                changed = true;
+            }
         }
 
         // 2. Sample live HTTP tasks.
@@ -1532,6 +1683,7 @@ impl CoreRunner {
                         first.completed_bytes = done;
                     }
                     self.dirty_tasks.insert(task_id.clone());
+                    self.tasks_dirty = true;
                     changed = true;
                 }
             }
@@ -1542,8 +1694,34 @@ impl CoreRunner {
             changed = true;
         }
 
-        // 4. Record global speed sparkline when active or non-zero tail (zero task cloning!).
-        let stats = compute_global_stats(self.tasks.values().map(Arc::as_ref));
+        // 3b. Enforce `seed_time_mins` directly without polling unchanged seeding torrents.
+        if self.settings.download.seed_time_mins > 0 && !self.bt_seeding_started.is_empty() {
+            let max_seed_dur =
+                Duration::from_secs(u64::from(self.settings.download.seed_time_mins) * 60);
+            let expired: Vec<String> = self
+                .bt_seeding_started
+                .iter()
+                .filter(|(id, started)| {
+                    started.elapsed() >= max_seed_dur
+                        && self
+                            .tasks
+                            .get(*id)
+                            .is_some_and(|t| t.status == TaskStatus::Seeding)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired {
+                self.cmd_stop_seeding(&id).await;
+                changed = true;
+            }
+        }
+
+        // 4. Record global speed sparkline when active or non-zero tail (reuse stats for snapshot).
+        let stats = if self.tasks_dirty {
+            compute_global_stats(self.tasks.values().map(Arc::as_ref))
+        } else {
+            self.cached_stats
+        };
         let has_motion = stats.total_download_speed > 0
             || stats.total_upload_speed > 0
             || stats.active_tasks > 0
@@ -1565,16 +1743,16 @@ impl CoreRunner {
             changed = true;
         }
 
-        // 5. Periodic SQLite checkpoint (every 5s while dirty).
+        // 5. Periodic SQLite checkpoint (every 5s while dirty), offloaded to blocking pool.
         if (!self.dirty_tasks.is_empty()
             || self.pending_db_dl_delta > 0
             || self.pending_db_ul_delta > 0)
             && self.last_db_flush.elapsed() >= Duration::from_secs(5)
         {
-            self.flush_dirty_to_db();
+            self.flush_dirty_to_db().await;
         }
 
-        changed
+        (changed, Some(stats))
     }
 
     async fn reconcile_bt_snapshots(&mut self, full_scan: bool) -> bool {
@@ -1639,6 +1817,7 @@ impl CoreRunner {
 
             if let Some(task_arc) = self.tasks.get_mut(&task_id) {
                 let prev_status = task_arc.status;
+                let prev_name_changed = !snap.name.is_empty() && task_arc.name != snap.name;
                 let prev_dl = task_arc.downloaded_bytes;
                 let prev_ul = task_arc.uploaded_bytes;
                 let prev_speed = (task_arc.download_speed, task_arc.upload_speed);
@@ -1646,11 +1825,13 @@ impl CoreRunner {
                 let task = Arc::make_mut(task_arc);
                 apply_bt_snapshot(task, &snap, now);
 
-                if task.status != prev_status
+                let status_changed = task.status != prev_status;
+                let metrics_changed = status_changed
+                    || prev_name_changed
                     || task.downloaded_bytes != prev_dl
                     || task.uploaded_bytes != prev_ul
-                    || (task.download_speed, task.upload_speed) != prev_speed
-                {
+                    || (task.download_speed, task.upload_speed) != prev_speed;
+                if metrics_changed {
                     self.dirty_tasks.insert(task_id.clone());
                     changed = true;
                 }
@@ -1683,10 +1864,17 @@ impl CoreRunner {
                     if ratio_hit || time_hit {
                         to_stop_seeding.push(task_id.clone());
                     }
+                } else {
+                    self.bt_seeding_started.remove(&task_id);
                 }
 
                 let task_ref = task_arc.clone();
                 self.update_bt_known_state(snap.rqbit_id, &task_ref);
+                if status_changed || prev_name_changed {
+                    self.mark_tasks_structure_changed();
+                } else if metrics_changed {
+                    self.mark_tasks_mutated();
+                }
             }
         }
 
@@ -1697,7 +1885,7 @@ impl CoreRunner {
                 name.clone(),
                 Some(task_id.clone()),
             );
-            let _ = self.event_tx.send(CoreEvent::TaskCompleted {
+            self.emit_event(CoreEvent::TaskCompleted {
                 task_id,
                 name,
                 final_path,
@@ -1783,7 +1971,7 @@ impl CoreRunner {
     }
 
     fn emit_toast(&self, message: String, is_error: bool) {
-        let _ = self.event_tx.send(CoreEvent::Toast { message, is_error });
+        self.emit_event(CoreEvent::Toast { message, is_error });
     }
 
     fn ordered_tasks(&self) -> Arc<[Arc<DownloadTask>]> {
@@ -1795,7 +1983,7 @@ impl CoreRunner {
         Arc::from(list)
     }
 
-    fn flush_dirty_to_db(&mut self) {
+    async fn flush_dirty_to_db(&mut self) {
         let batch: Vec<Arc<DownloadTask>> = self
             .dirty_tasks
             .drain()
@@ -1804,16 +1992,26 @@ impl CoreRunner {
         let dl_delta = self.pending_db_dl_delta;
         let ul_delta = self.pending_db_ul_delta;
         if !batch.is_empty() || dl_delta > 0 || ul_delta > 0 {
-            let _ = self.db.flush_dirty_batch(&batch, dl_delta, ul_delta);
             self.pending_db_dl_delta = 0;
             self.pending_db_ul_delta = 0;
+            let db = self.db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db.flush_dirty_batch(&batch, dl_delta, ul_delta);
+            })
+            .await;
         }
         self.last_db_flush = Instant::now();
     }
 
-    fn publish_snapshot(&mut self) {
-        let tasks = self.ordered_tasks();
-        let stats = compute_global_stats(tasks.iter().map(Arc::as_ref));
+    fn publish_snapshot(&mut self, precomputed_stats: Option<GlobalStats>) {
+        if self.tasks_dirty {
+            self.cached_tasks_arc = self.ordered_tasks();
+            self.cached_stats = precomputed_stats.unwrap_or_else(|| {
+                compute_global_stats(self.cached_tasks_arc.iter().map(Arc::as_ref))
+            });
+            self.tasks_dirty = false;
+        }
+
         let unread_notifications = self.notifications.iter().filter(|n| !n.read).count();
         let rev = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -1824,8 +2022,8 @@ impl CoreRunner {
         }
 
         let next = Arc::new(CoreSnapshot {
-            tasks,
-            stats,
+            tasks: self.cached_tasks_arc.clone(),
+            stats: self.cached_stats,
             speed_history: self.cached_speed_history_arc.clone(),
             transfer: self.transfer,
             settings: self.cached_settings_arc.clone(),
@@ -1837,6 +2035,8 @@ impl CoreRunner {
             tracker_last_sync_at: self.tracker_last_sync_at,
             bt_ready: self.bt_engine.is_some(),
             revision: rev,
+            tasks_structure_rev: self.tasks_structure_rev,
+            notifications_rev: self.notifications_rev,
         });
 
         *self.snapshot.write() = next;
@@ -1847,6 +2047,9 @@ impl CoreRunner {
 
     async fn handle_shutdown(&mut self) {
         info!("shutting down baixar-core");
+        *self.event_tx.write() = None;
+        *self.wake_cb.write() = None;
+        self.shared_http_client = None;
         for (_, active) in self.active_http.drain() {
             active.cancel.cancel();
         }
@@ -1865,7 +2068,7 @@ impl CoreRunner {
                 self.dirty_tasks.insert(task.id.clone());
             }
         }
-        self.flush_dirty_to_db();
+        self.flush_dirty_to_db().await;
         let _ = self.settings_store.save(&self.settings);
     }
 }
@@ -1896,6 +2099,10 @@ fn apply_bt_snapshot(task: &mut DownloadTask, snap: &BtTaskSnapshot, now_ms: i64
     task.updated_at = now_ms;
     if !snap.files.is_empty() {
         task.files = snap.files.clone();
+    } else if !snap.file_progress.is_empty() {
+        for (file, &done) in task.files.iter_mut().zip(snap.file_progress.iter()) {
+            file.completed_bytes = done.min(file.size);
+        }
     }
     let ext = task.bt.get_or_insert_with(BtExtension::default);
     if ext.info_hash != snap.info_hash {
@@ -1955,10 +2162,12 @@ fn cleanup_http_files(task: &DownloadTask, mode: FileDeletionMode) {
     if final_path == save_dir || final_path.parent().is_none() {
         return;
     }
+    let part_state = part_state_path(&final_path);
     let targets = [
         final_path.clone(),
         incomplete_path(&final_path),
-        part_state_path(&final_path),
+        part_state.clone(),
+        part_state.with_extension("json.tmp"),
     ];
     for target in targets {
         if !target.exists() {
@@ -1983,10 +2192,16 @@ pub fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
         if target.exists() {
-            let _ = std::process::Command::new("open")
+            if let Ok(mut child) = std::process::Command::new("open")
                 .arg("-R")
                 .arg(target)
-                .spawn();
+                .spawn()
+            {
+                // Reap short-lived `open` process so it never lingers as a zombie.
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
             return;
         }
     }
@@ -2013,5 +2228,120 @@ pub fn open_task_file(path: &str) {
         let _ = open::that(target);
     } else if let Some(parent) = target.parent() {
         let _ = open::that(parent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_closes_event_subscribers_and_signals_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_core(Some(dir.path().to_path_buf())).unwrap();
+        let reader = handle.snapshot_reader();
+        let mut rx = handle.subscribe_events();
+
+        // SnapshotReader works without owning command/event senders.
+        assert_eq!(reader.snapshot().revision, 1);
+
+        handle.shutdown_and_wait(Duration::from_secs(2));
+        // Event channel must close immediately on shutdown so bridge threads exit cleanly.
+        assert!(matches!(
+            rx.blocking_recv(),
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn dropping_all_core_handles_shuts_down_runtime_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = start_core(Some(dir.path().to_path_buf())).unwrap();
+        let mut rx = handle.subscribe_events();
+        let done = handle.shutdown_done.clone();
+
+        // Drop the only CoreHandle without sending CoreCommand::Shutdown.
+        drop(handle);
+
+        let (lock, cvar) = &*done;
+        let mut finished = lock.lock();
+        if !*finished {
+            cvar.wait_for(&mut finished, Duration::from_secs(3));
+        }
+        assert!(*finished, "core runtime thread leaked after CoreHandle drop");
+        assert!(matches!(
+            rx.blocking_recv(),
+            Err(broadcast::error::RecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn clear_stopped_removes_tasks_and_torrent_meta_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_file = dir.path().join("torrents").join("deadbeef.torrent");
+        std::fs::create_dir_all(meta_file.parent().unwrap()).unwrap();
+        std::fs::write(&meta_file, b"dummy").unwrap();
+
+        {
+            let db = TaskDatabase::open(dir.path()).unwrap();
+            let now = Utc::now().timestamp_millis();
+            let completed = DownloadTask {
+                id: "done-1".into(),
+                name: "done.iso".into(),
+                task_type: TaskType::Bt,
+                status: TaskStatus::Completed,
+                progress: 1.0,
+                total_bytes: 1000,
+                downloaded_bytes: 1000,
+                uploaded_bytes: 0,
+                download_speed: 0,
+                upload_speed: 0,
+                eta_seconds: 0,
+                connections: 0,
+                save_dir: dir.path().to_string_lossy().into_owned(),
+                filename: "done.iso".into(),
+                final_path: dir.path().join("done.iso").to_string_lossy().into_owned(),
+                uris: vec![],
+                headers: HashMap::new(),
+                user_agent: None,
+                referer: None,
+                cookie: None,
+                proxy: None,
+                split: 1,
+                dl_limit: 0,
+                ul_limit: 0,
+                created_at: now,
+                updated_at: now,
+                finished_at: Some(now),
+                error_code: None,
+                error_message: None,
+                files: vec![],
+                bt: Some(BtExtension {
+                    info_hash: "deadbeef".into(),
+                    torrent_meta_path: Some(meta_file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            };
+            db.upsert_task(&completed).unwrap();
+        }
+
+        let handle = start_core(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(handle.snapshot().tasks.len(), 1);
+        let initial_struct_rev = handle.snapshot().tasks_structure_rev;
+
+        handle.send(CoreCommand::ClearStopped);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.snapshot().tasks.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        let snap = handle.snapshot();
+        assert!(snap.tasks.is_empty());
+        assert!(snap.tasks_structure_rev > initial_struct_rev);
+        assert!(
+            !meta_file.exists(),
+            "ClearStopped should remove orphaned .torrent metadata file"
+        );
+        handle.shutdown_and_wait(Duration::from_secs(2));
     }
 }

@@ -1,6 +1,5 @@
 //! Liquid Glass Notification Center (`max-w: 860px`) with semantic squircle icons.
 
-use chrono::{Local, TimeZone};
 use cpui::{IconName, Scrollbar, Ui};
 use baixar_core::{CoreCommand, CoreHandle, CoreSnapshot, NotificationKind};
 
@@ -95,7 +94,7 @@ pub fn render_notifications(
                             });
                     } else {
                         ui.column().w_fill().gap(10).children(|ui| {
-                            for item in snap.notifications.iter() {
+                            for (idx, item) in snap.notifications.iter().enumerate() {
                                 ui.key(&item.id, |ui| {
                                     let (icon, badge_col) = match item.kind {
                                         NotificationKind::TaskComplete => {
@@ -110,11 +109,7 @@ pub fn render_notifications(
                                         NotificationKind::Info => (IconName::Info, PALETTE_16[0]),
                                     };
 
-                                    let time_str = Local
-                                        .timestamp_millis_opt(item.created_at)
-                                        .single()
-                                        .map(|dt| dt.format("%m-%d %H:%M").to_string())
-                                        .unwrap_or_default();
+                                    let time_str = summary.notification_time(idx);
 
                                     glass_card(ui, g, |ui| {
                                         ui.row().w_fill().items_center().gap(12).children(|ui| {

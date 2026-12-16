@@ -65,6 +65,7 @@ pub fn render_add_task(
                             false,
                             g,
                         ) {
+                            draft.reset_from_settings(&snap.settings);
                             done = true;
                         }
                         ui.text(s.pick("新建下载任务", "New Download Task"))
@@ -166,6 +167,7 @@ pub fn render_add_task(
                             false,
                             g,
                         ) {
+                            draft.reset_from_settings(&snap.settings);
                             done = true;
                         }
                         if pill_button(

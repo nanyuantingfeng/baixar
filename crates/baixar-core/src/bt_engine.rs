@@ -35,6 +35,8 @@ pub struct BtTaskSnapshot {
     pub peers: u32,
     pub seeds: u32,
     pub files: Vec<TaskFile>,
+    /// Lightweight per-file completed byte counts when metadata already exists (avoids cloning paths every tick).
+    pub file_progress: Vec<u64>,
     pub selected_files: Vec<usize>,
     pub trackers: Vec<String>,
     pub output_folder: String,
@@ -352,11 +354,14 @@ impl BtEngine {
                         && prev.peers == peers
                         && prev.seeds == seeds
                         && (prev.has_files || stats.total_bytes == 0);
-                    if unchanged && status != TaskStatus::Seeding {
+                    if unchanged {
                         continue;
                     }
-                    let include_files =
-                        !prev.has_files || prev.downloaded_bytes != stats.progress_bytes;
+                    // Full file metadata (with path strings) is only needed on initial discovery;
+                    // subsequent progress ticks only carry flat `file_progress` byte counts.
+                    let include_files = !prev.has_files && stats.total_bytes > 0;
+                    let include_file_progress =
+                        prev.has_files && prev.downloaded_bytes != stats.progress_bytes;
                     let include_trackers = !prev.has_trackers;
                     out.push(snapshot_handle_with_stats(
                         handle,
@@ -367,6 +372,7 @@ impl BtEngine {
                         peers,
                         seeds,
                         include_files,
+                        include_file_progress,
                         include_trackers,
                     ));
                 } else {
@@ -379,6 +385,7 @@ impl BtEngine {
                         peers,
                         seeds,
                         true,
+                        false,
                         true,
                     ));
                 }
@@ -463,6 +470,7 @@ fn snapshot_handle(
         peers,
         seeds,
         include_files,
+        false,
         include_trackers,
     )
 }
@@ -477,6 +485,7 @@ fn snapshot_handle_with_stats(
     peers: u32,
     seeds: u32,
     include_files: bool,
+    include_file_progress: bool,
     include_trackers: bool,
 ) -> BtTaskSnapshot {
     let info_hash = handle.info_hash().as_string();
@@ -493,7 +502,7 @@ fn snapshot_handle_with_stats(
         Vec::new()
     };
 
-    let (files, selected_files) = if include_files {
+    let (files, file_progress, selected_files) = if include_files {
         let only_files_set: Option<HashSet<usize>> = handle
             .only_files()
             .map(|v| v.into_iter().collect());
@@ -524,9 +533,11 @@ fn snapshot_handle_with_stats(
             .filter(|f| f.selected)
             .map(|f| f.index)
             .collect();
-        (files, selected_files)
+        (files, Vec::new(), selected_files)
+    } else if include_file_progress {
+        (Vec::new(), stats.file_progress, Vec::new())
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
 
     BtTaskSnapshot {
@@ -542,6 +553,7 @@ fn snapshot_handle_with_stats(
         peers,
         seeds,
         files,
+        file_progress,
         selected_files,
         trackers,
         output_folder,
