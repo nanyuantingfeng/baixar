@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "baixar-app"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "baixar-core",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "baixar-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "baixar-tray"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "anyhow",
  "baixar-core",
