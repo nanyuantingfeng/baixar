@@ -15,7 +15,7 @@ cask "baixar" do
     strategy :github_latest
   end
 
-  depends_on macos: ">= :big_sur"
+  depends_on macos: :big_sur
 
   app "Baixar.app"
   binary "#{appdir}/Baixar.app/Contents/MacOS/baixar"
