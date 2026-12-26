@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-26
+
+### Added
+
+- **Auto-open Completed Files Setting (`auto_open_on_complete`)**
+  - Added an **Auto-open File on Completion** (`下载完成后自动打开文件`) toggle under *Settings -> General -> Menu Bar & Notifications*, **disabled by default** (`false`) and backward-compatible with existing `settings.json` files via `#[serde(default)]`.
+  - Switched `open_task_file` and `reveal_in_file_manager` fallback to `open::that_detached` so launching external handlers never blocks UI or event-bridge threads.
+- **Dynamic Work-Stealing Segment Planner, Host Concurrency Learning & Happy Eyeballs DNS**
+  - Added `planner` (`SegmentPlanner`) with 4 KiB-aligned initial tiling, adjacent non-receiving worker preemption, speed-weighted proportional splitting (`worth_splitting` RTT/floor guard), `claim`/`commit` separation, and `disk_wait`-aware stall rescue.
+  - Added `host_limits` (`HostLimits` / `OwnConnection`) shared across downloads to learn per-host active connection caps (`429` / `503` / connection-refusal backoff with working-connection floors).
+  - Added `dns` (`RacingDnsResolver`) implementing RFC 8305 Happy Eyeballs staggered dual-stack TCP connection racing with per-host winning-IP cache.
+
+### Changed
+
+- **High-Throughput HTTP/HTTPS Download Engine (`http_engine`)**
+  - Forced HTTP/1.1 multi-TCP pooling (`.http1_only()`) for parallel `Range` transfers so multiple segments utilize independent TCP congestion windows instead of coalescing onto a single HTTP/2 stream.
+  - Replaced separate `HEAD` + `GET` startup with a single streaming `GET` probe (`Range: bytes=0-`) that hands off non-seekable `200 OK` or unknown-length streams seamlessly without restarting.
+  - Added overlapped pipelined `pwrite` / `seek_write` disk writers (`SegmentWriter`) with reusable `256 KiB` buffer pools, adaptive checkpoint flushing (`Synced`), slow/stalled worker shedding (`LinkMeter`), RFC 9110 strong validator + `If-Range` verification, 64-byte resume overlap checks, cross-host redirect credential scoping, and expired signed-redirect URL auto-refresh.
+  - Lowered default `min_split_size` to `256 KiB` (minimum `16 KiB`) and default `retry_wait_secs` to `2s`, and added a 2s graceful shutdown drain for active HTTP tasks so partial progress checkpoints flush cleanly on quit.
+- **Instant-Wake Bandwidth Limiter (`speed_limit`)**
+  - Upgraded `BandwidthLimiter` with `tokio::sync::Notify` immediate wakeups when limits are raised or lifted, `era`/`earned` baseline marks, and unused token refunds on cancellation.
+
+### Fixed
+
+- **macOS `"Choose Application"` Popup on Download Completion**
+  - Fixed `notify-rust` / `mac-notification-sys` triggering an AppleScript lookup for `"use_default"` (which caused macOS to pop up a modal **Choose Application** dialog whenever a download finished or failed) by resolving a LaunchServices-registered bundle identifier (`NSBundle.mainBundle` -> `app.baixar.Baixar` -> `com.apple.Finder`) via AppKit and binding `notify_rust::set_application` once before showing notifications.
+- **Homebrew Cask & BitTorrent Fallback Polish**
+  - Updated `packaging/homebrew/Casks/baixar.rb.tmpl` to use symbol syntax (`depends_on macos: :big_sur`) for Homebrew 7.0+ compatibility.
+  - Preserved `ratelimits` and `trackers` when `BtEngine` falls back to an ephemeral listen port.
+
 ## [0.0.2] - 2026-12-16
 
 ### Fixed
@@ -56,6 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Homebrew Cask & Formula templates (`packaging/homebrew/`), renderer script (`scripts/render-homebrew.sh`), and automated publishing to `nanyuantingfeng/homebrew-tap` on stable releases.
   - CLI `--version` / `--help` flags for `baixar`.
 
-[Unreleased]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.2...HEAD
+[Unreleased]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.3...HEAD
+[0.0.3]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/nanyuantingfeng/baixar/releases/tag/v0.0.1
