@@ -16,6 +16,7 @@ use tracing::{error, info, warn};
 use crate::bt_engine::{BtEngine, BtKnownState, BtTaskSnapshot, parse_torrent_preview};
 use crate::db::TaskDatabase;
 use crate::error::{CoreError, CoreResult, DownloadErrorCode};
+use crate::host_limits::HostLimits;
 use crate::http_engine::{
     HttpDownloadJob, HttpDownloadOutcome, HttpProgressTracker, build_http_client,
     filename_from_url, run_http_download,
@@ -114,6 +115,7 @@ impl CoreHandle {
 struct ActiveHttpRuntime {
     cancel: CancellationToken,
     tracker: Arc<HttpProgressTracker>,
+    handle: tokio::task::JoinHandle<()>,
     last_bytes: u64,
     last_sample: Instant,
     smoothed_speed: f64,
@@ -269,6 +271,7 @@ struct CoreRunner {
     settings: AppSettings,
     cached_settings_arc: Arc<AppSettings>,
     shared_http_client: Option<Client>,
+    host_limits: Arc<HostLimits>,
     tasks: HashMap<String, Arc<DownloadTask>>,
     task_order: Vec<String>,
     cached_tasks_arc: Arc<[Arc<DownloadTask>]>,
@@ -366,6 +369,7 @@ impl CoreRunner {
             settings,
             cached_settings_arc,
             shared_http_client: None,
+            host_limits: Arc::new(HostLimits::new()),
             tasks,
             task_order,
             cached_tasks_arc,
@@ -1390,16 +1394,6 @@ impl CoreRunner {
         let cancel = CancellationToken::new();
         let initial_bytes = task.downloaded_bytes;
         self.mark_tasks_structure_changed();
-        self.active_http.insert(
-            id.to_string(),
-            ActiveHttpRuntime {
-                cancel: cancel.clone(),
-                tracker: tracker.clone(),
-                last_bytes: initial_bytes,
-                last_sample: Instant::now(),
-                smoothed_speed: 0.0,
-            },
-        );
 
         let task_id = id.to_string();
         let resolved_id = task_id.clone();
@@ -1407,17 +1401,21 @@ impl CoreRunner {
         let tx_done = self.internal_tx.clone();
         let download_cfg = self.settings.download.clone();
         let proxy_cfg = self.settings.proxy.clone();
+        let host_limits = self.host_limits.clone();
         let global_limiter = self.global_dl_limiter.clone();
+        let tracker_spawn = tracker.clone();
+        let cancel_spawn = cancel.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let res = run_http_download(
                 job,
                 download_cfg,
                 proxy_cfg,
                 shared_client,
+                host_limits,
                 global_limiter,
-                tracker,
-                cancel,
+                tracker_spawn,
+                cancel_spawn,
                 move |filename, final_path, total_bytes| {
                     let _ = tx_resolved.send(InternalEvent::HttpResolved {
                         task_id: resolved_id,
@@ -1433,6 +1431,18 @@ impl CoreRunner {
                 result: res,
             });
         });
+
+        self.active_http.insert(
+            id.to_string(),
+            ActiveHttpRuntime {
+                cancel,
+                tracker,
+                handle,
+                last_bytes: initial_bytes,
+                last_sample: Instant::now(),
+                smoothed_speed: 0.0,
+            },
+        );
     }
 
     async fn handle_internal(&mut self, ev: InternalEvent) {
@@ -2050,8 +2060,20 @@ impl CoreRunner {
         *self.event_tx.write() = None;
         *self.wake_cb.write() = None;
         self.shared_http_client = None;
+        let mut http_handles = Vec::new();
         for (_, active) in self.active_http.drain() {
             active.cancel.cancel();
+            http_handles.push(active.handle);
+        }
+        // Give active HTTP workers a short grace window to flush in-flight disk buffers
+        // and write crash-safe `.baixar.partstate.json` checkpoints before exit.
+        if !http_handles.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                for handle in http_handles {
+                    let _ = handle.await;
+                }
+            })
+            .await;
         }
         if let Some(bt) = self.bt_engine.take() {
             bt.stop().await;
@@ -2219,15 +2241,15 @@ pub fn reveal_in_file_manager(path: &str) {
     } else {
         target.parent().unwrap_or(target)
     };
-    let _ = open::that(dir);
+    let _ = open::that_detached(dir);
 }
 
 pub fn open_task_file(path: &str) {
     let target = Path::new(path);
     if target.exists() {
-        let _ = open::that(target);
+        let _ = open::that_detached(target);
     } else if let Some(parent) = target.parent() {
-        let _ = open::that(parent);
+        let _ = open::that_detached(parent);
     }
 }
 

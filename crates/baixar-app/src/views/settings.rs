@@ -324,6 +324,24 @@ fn render_general_tab(
 
         inset_row(
             ui,
+            PALETTE_16[2],
+            IconName::FileOpen,
+            s.pick("下载完成后自动打开文件", "Auto-open File on Completion"),
+            Some(s.pick(
+                "默认关闭，开启后在任务完成时使用系统默认应用打开",
+                "Off by default; opens completed files with default system app",
+            )),
+            g,
+            |ui| {
+                if ui.switch(&mut general.auto_open_on_complete, "").changed() {
+                    draft.dirty = true;
+                }
+            },
+        );
+        inset_divider(ui, g);
+
+        inset_row(
+            ui,
             PALETTE_16[15],
             IconName::Warning,
             s.pick("下载失败时发送系统通知", "Notify on Failure"),

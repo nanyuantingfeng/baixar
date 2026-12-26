@@ -289,12 +289,12 @@ impl Default for DownloadSettings {
         Self {
             max_concurrent_downloads: 5,
             split: 8,
-            min_split_size: 4 * 1024 * 1024,
+            min_split_size: 256 * 1024,
             user_agent: "Baixar/0.1 (Rust)".to_string(),
             connect_timeout_secs: 20,
             socket_timeout_secs: 30,
             max_tries: 5,
-            retry_wait_secs: 3,
+            retry_wait_secs: 2,
             dht_enabled: true,
             bt_listen_port: 21301,
             seed_ratio: 1.0,
@@ -313,6 +313,8 @@ pub struct GeneralSettings {
     pub byte_unit_system: ByteUnitSystem,
     pub tray_speedometer: bool,
     pub notify_on_complete: bool,
+    #[serde(default)]
+    pub auto_open_on_complete: bool,
     pub notify_on_error: bool,
     pub autofill_clipboard: bool,
     pub file_deletion_mode: FileDeletionMode,
@@ -329,6 +331,7 @@ impl Default for GeneralSettings {
             byte_unit_system: ByteUnitSystem::Decimal,
             tray_speedometer: true,
             notify_on_complete: true,
+            auto_open_on_complete: false,
             notify_on_error: true,
             autofill_clipboard: true,
             file_deletion_mode: FileDeletionMode::Trash,
@@ -364,7 +367,7 @@ impl AppSettings {
     pub fn clamp_in_place(&mut self) {
         self.download.max_concurrent_downloads = self.download.max_concurrent_downloads.clamp(1, 32);
         self.download.split = self.download.split.clamp(1, 32);
-        self.download.min_split_size = self.download.min_split_size.clamp(512 * 1024, 256 * 1024 * 1024);
+        self.download.min_split_size = self.download.min_split_size.clamp(16 * 1024, 256 * 1024 * 1024);
         self.download.connect_timeout_secs = self.download.connect_timeout_secs.clamp(3, 300);
         self.download.socket_timeout_secs = self.download.socket_timeout_secs.clamp(5, 600);
         self.download.max_tries = self.download.max_tries.clamp(1, 50);
@@ -479,16 +482,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SettingsStore::new(dir.path());
         let mut settings = store.load().unwrap();
+        assert!(!settings.general.auto_open_on_complete);
         settings.download.split = 12;
         settings.speed_limit.turtle = TurtleMode::On;
+        settings.general.auto_open_on_complete = true;
         store.save(&settings).unwrap();
 
         let reloaded = store.load().unwrap();
         assert_eq!(reloaded.download.split, 12);
         assert_eq!(reloaded.speed_limit.turtle, TurtleMode::On);
+        assert!(reloaded.general.auto_open_on_complete);
+
+        // Legacy settings.json files written before `auto_open_on_complete` existed must
+        // deserialize cleanly without resetting user preferences, defaulting the toggle to false.
+        let mut legacy_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.path()).unwrap()).unwrap();
+        legacy_value["general"]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_open_on_complete");
+        std::fs::write(
+            store.path(),
+            serde_json::to_string_pretty(&legacy_value).unwrap(),
+        )
+        .unwrap();
+        let migrated = store.load().unwrap();
+        assert_eq!(migrated.download.split, 12);
+        assert!(!migrated.general.auto_open_on_complete);
 
         std::fs::write(store.path(), "{invalid json").unwrap();
         let recovered = store.load().unwrap();
         assert_eq!(recovered.download.split, DownloadSettings::default().split);
+        assert!(!recovered.general.auto_open_on_complete);
     }
 }

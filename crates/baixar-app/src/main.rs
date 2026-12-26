@@ -1235,20 +1235,64 @@ impl BaixarApp {
     }
 }
 
-fn dispatch_os_notification(event: &CoreEvent, snap: &CoreSnapshot) {
-    match event {
-        CoreEvent::TaskCompleted { name, .. } if snap.settings.general.notify_on_complete => {
-            if let Err(err) = notify_rust::Notification::new()
-                .summary("Baixar — 下载完成")
-                .body(name)
-                .show()
-            {
-                warn!("failed to send OS completion notification: {err}");
+#[cfg(target_os = "macos")]
+fn macos_notification_init_result() -> &'static Result<String, String> {
+    static READY: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+    READY.get_or_init(|| {
+        let bundle_id = crate::macos_glass::resolve_notification_bundle_id();
+        match notify_rust::set_application(&bundle_id) {
+            Ok(()) => Ok(bundle_id),
+            Err(err) => {
+                warn!(
+                    bundle_id = %bundle_id,
+                    "failed to bind macOS notification bundle identifier ({err}); suppressing native banner to avoid AppleScript prompt"
+                );
+                Err(format!("bundle_id={bundle_id}: {err}"))
             }
         }
-        CoreEvent::TaskFailed { name, message, .. } if snap.settings.general.notify_on_error => {
+    })
+}
+
+fn ensure_os_notifications_initialized() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_notification_init_result().is_ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+fn dispatch_os_notification(event: &CoreEvent, snap: &CoreSnapshot) {
+    let s = Strings::of(snap.settings.general.language);
+    match event {
+        CoreEvent::TaskCompleted {
+            name, final_path, ..
+        } => {
+            if snap.settings.general.notify_on_complete && ensure_os_notifications_initialized() {
+                let summary = s.pick("Baixar — 下载完成", "Baixar — Download Complete");
+                if let Err(err) = notify_rust::Notification::new()
+                    .summary(summary)
+                    .body(name)
+                    .show()
+                {
+                    warn!("failed to send OS completion notification: {err}");
+                }
+            }
+            if snap.settings.general.auto_open_on_complete && !final_path.trim().is_empty() {
+                baixar_core::open_task_file(final_path);
+            }
+        }
+        CoreEvent::TaskFailed { name, message, .. }
+            if snap.settings.general.notify_on_error && ensure_os_notifications_initialized() =>
+        {
+            let summary = match snap.settings.general.language {
+                Language::ZhCn => format!("Baixar — 下载失败: {name}"),
+                Language::EnUs => format!("Baixar — Download Failed: {name}"),
+            };
             if let Err(err) = notify_rust::Notification::new()
-                .summary(&format!("Baixar — 下载失败: {name}"))
+                .summary(&summary)
                 .body(message)
                 .show()
             {
@@ -1624,5 +1668,26 @@ mod tests {
         assert!(app.pending_toasts.len() <= MAX_PENDING_TOASTS);
 
         core.shutdown_and_wait(Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_notification_bundle_id_resolves_without_applescript_prompt() {
+        let bundle_id = crate::macos_glass::resolve_notification_bundle_id();
+        assert!(
+            !bundle_id.is_empty() && bundle_id.contains('.'),
+            "expected LaunchServices bundle identifier, got {bundle_id:?}"
+        );
+        assert_ne!(bundle_id, "use_default");
+        // Verify initialization never panics or triggers an AppleScript prompt; under a restricted
+        // CI/Seatbelt sandbox that blocks `usernoted` Mach IPC, `set_application` gracefully falls
+        // back to `Err` and suppresses native banners.
+        match macos_notification_init_result() {
+            Ok(bound) => assert_eq!(bound, &bundle_id),
+            Err(msg) => assert!(
+                msg.contains(&bundle_id),
+                "unexpected init error message: {msg}"
+            ),
+        }
     }
 }

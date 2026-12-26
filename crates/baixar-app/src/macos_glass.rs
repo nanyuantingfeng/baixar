@@ -84,6 +84,17 @@ pub fn sync_native_appearance(ui: &Ui<'_>, mode: baixar_core::ThemeMode) {
     }
 }
 
+/// Resolve a LaunchServices-registered macOS bundle identifier for `notify-rust` /
+/// `mac-notification-sys` without invoking AppleScript.
+///
+/// Without an explicit `notify_rust::set_application(...)` call, `mac-notification-sys` falls back
+/// to an AppleScript lookup (`get id of application "use_default"`), which causes macOS to pop up
+/// a modal `"Choose Application"` dialog (`Where is use_default?`) when a download finishes.
+#[cfg(target_os = "macos")]
+pub fn resolve_notification_bundle_id() -> String {
+    macos::resolve_notification_bundle_id()
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::CString;
@@ -361,6 +372,63 @@ mod macos {
             msg_send![class!(NSAppearance), appearanceNamed: ns_str];
         if !appearance.is_null() {
             let _: () = msg_send![ns_window, setAppearance: appearance];
+        }
+    }
+
+    const BAIXAR_BUNDLE_ID: &str = "app.baixar.Baixar";
+    const FALLBACK_NOTIFICATION_BUNDLE_ID: &str = "com.apple.Finder";
+
+    pub fn resolve_notification_bundle_id() -> String {
+        // SAFETY: `NSBundle.mainBundle` and `-[NSWorkspace URLForApplicationWithBundleIdentifier:]`
+        // are thread-safe LaunchServices queries; `autoreleasepool` drains temporary Obj-C objects
+        // even when called from the background event-bridge thread.
+        autoreleasepool(|_| unsafe {
+            let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let ws_ref = ws.as_ref();
+
+            // 1. Prefer the running `.app` bundle's own CFBundleIdentifier when registered.
+            let main_bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+            if let Some(bundle) = main_bundle.as_ref() {
+                let bid_ns: *mut AnyObject = msg_send![bundle, bundleIdentifier];
+                if !bid_ns.is_null() {
+                    let utf8: *const std::ffi::c_char = msg_send![bid_ns, UTF8String];
+                    if !utf8.is_null() {
+                        let bid = std::ffi::CStr::from_ptr(utf8).to_string_lossy();
+                        let trimmed = bid.trim();
+                        if !trimmed.is_empty()
+                            && ws_ref.is_some_and(|w| is_bundle_id_registered(w, trimmed))
+                        {
+                            return trimmed.to_owned();
+                        }
+                    }
+                }
+            }
+
+            // 2. If running as a standalone CLI binary while Baixar.app is installed on the host,
+            //    attribute notifications to Baixar.app.
+            if ws_ref.is_some_and(|w| is_bundle_id_registered(w, BAIXAR_BUNDLE_ID)) {
+                return BAIXAR_BUNDLE_ID.to_owned();
+            }
+
+            // 3. Always-registered system bundle fallback for unbundled dev/CLI builds so
+            //    `mac-notification-sys` never executes its `"use_default"` AppleScript prompt.
+            FALLBACK_NOTIFICATION_BUNDLE_ID.to_owned()
+        })
+    }
+
+    unsafe fn is_bundle_id_registered(ws: &AnyObject, bundle_id: &str) -> bool {
+        let Ok(cstr) = CString::new(bundle_id) else {
+            return false;
+        };
+        unsafe {
+            let ns_str: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: cstr.as_ptr()];
+            if ns_str.is_null() {
+                return false;
+            }
+            let url: *mut AnyObject =
+                msg_send![ws, URLForApplicationWithBundleIdentifier: ns_str];
+            !url.is_null()
         }
     }
 }

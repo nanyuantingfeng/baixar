@@ -120,6 +120,23 @@ impl BtEngine {
             settings.download.bt_listen_port,
         );
 
+        let ratelimits = LimitsConfig {
+            download_bps: NonZeroU32::new(
+                settings
+                    .speed_limit
+                    .base
+                    .download
+                    .min(u64::from(u32::MAX)) as u32,
+            ),
+            upload_bps: NonZeroU32::new(
+                settings
+                    .speed_limit
+                    .base
+                    .upload
+                    .min(u64::from(u32::MAX)) as u32,
+            ),
+        };
+
         let opts = SessionOptions {
             dht: if settings.download.dht_enabled {
                 Some(DhtSessionConfig::default())
@@ -136,23 +153,8 @@ impl BtEngine {
                 enable_upnp_port_forwarding: true,
                 ..Default::default()
             }),
-            ratelimits: LimitsConfig {
-                download_bps: NonZeroU32::new(
-                    settings
-                        .speed_limit
-                        .base
-                        .download
-                        .min(u64::from(u32::MAX)) as u32,
-                ),
-                upload_bps: NonZeroU32::new(
-                    settings
-                        .speed_limit
-                        .base
-                        .upload
-                        .min(u64::from(u32::MAX)) as u32,
-                ),
-            },
-            trackers: parsed_trackers,
+            ratelimits,
+            trackers: parsed_trackers.clone(),
             peer_limit: Some(settings.download.bt_max_peers),
             client_name_and_version: Some("Baixar/0.1".to_string()),
             ..Default::default()
@@ -173,6 +175,8 @@ impl BtEngine {
                         folder: Some(data_dir.join("rqbit")),
                     }),
                     listen: None,
+                    ratelimits,
+                    trackers: parsed_trackers,
                     peer_limit: Some(settings.download.bt_max_peers),
                     client_name_and_version: Some("Baixar/0.1".to_string()),
                     ..Default::default()
