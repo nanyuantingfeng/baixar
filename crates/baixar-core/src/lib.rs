@@ -8,6 +8,7 @@ pub mod http_engine;
 pub mod manager;
 pub mod model;
 pub mod planner;
+pub mod rpc;
 pub mod sanitize;
 pub mod settings;
 pub mod speed_limit;
@@ -27,10 +28,11 @@ pub use model::{
     TrackerEntry, TransferStats,
 };
 pub use settings::{
-    AppSettings, DownloadSettings, FileDeletionMode, GeneralSettings, Language, ProxyProtocol,
-    ProxySettings, SettingsStore, SpeedLimitAdaptive, SpeedLimitProfile, SpeedLimitReason,
-    SpeedLimitSchedule, SpeedLimitSettings, ThemeMode, TrackerSettings, TrackerSource, TurtleMode,
-    default_data_dir, default_downloads_dir,
+    AppSettings, BrowserIntegrationSettings, DEFAULT_BROWSER_RPC_PORT, DownloadSettings,
+    FileDeletionMode, GeneralSettings, Language, ProxyProtocol, ProxySettings, SettingsStore,
+    SpeedLimitAdaptive, SpeedLimitProfile, SpeedLimitReason, SpeedLimitSchedule,
+    SpeedLimitSettings, ThemeMode, TrackerSettings, TrackerSource, TurtleMode, default_data_dir,
+    default_downloads_dir,
 };
 pub use url_parser::{
     ParsedSourceItem, ParsedSourceKind, extract_magnet_display_name, extract_magnet_info_hash,

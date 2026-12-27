@@ -369,6 +369,74 @@ fn render_general_tab(
             },
         );
     });
+
+    let browser = &mut draft.settings.browser;
+    let browser_port_text = &mut draft.browser_port_text;
+    let mut browser_dirty = false;
+    inset_group(
+        ui,
+        s.pick(
+            "浏览器扩展接管 (Chrome / Edge / Arc)",
+            "Browser Extension Bridge",
+        ),
+        g,
+        |ui| {
+            inset_row(
+                ui,
+                PALETTE_16[9],
+                IconName::Globe,
+                s.pick("启用本地浏览器接管服务", "Enable Local Browser Bridge"),
+                Some(s.pick(
+                    "监听 127.0.0.1 本地端口，接收 Chrome 插件拦截的下载请求",
+                    "Listens on 127.0.0.1 to accept downloads intercepted by Chrome extension",
+                )),
+                g,
+                |ui| {
+                    if ui.switch(&mut browser.enabled, "").changed() {
+                        browser_dirty = true;
+                    }
+                },
+            );
+            if browser.enabled {
+                inset_divider(ui, g);
+                ui.column().w_fill().px(16).py(12).gap(10).children(|ui| {
+                    ui.row().w_fill().gap(10).children(|ui| {
+                        ui.column().w(140).gap(4).children(|ui| {
+                            ui.text(s.pick("本地端口 (127.0.0.1)", "Local Port (127.0.0.1)"))
+                                .text_size(11.5)
+                                .text_color(g.text_muted);
+                            if ui
+                                .text_input(browser_port_text)
+                                .placeholder("21300")
+                                .changed()
+                            {
+                                browser_dirty = true;
+                            }
+                        });
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(s.pick("接口校验密钥（可选）", "API Secret Token (optional)"))
+                                .text_size(11.5)
+                                .text_color(g.text_muted);
+                            if ui
+                                .text_input(&mut browser.token)
+                                .password()
+                                .placeholder(s.pick(
+                                    "留空则仅校验浏览器扩展 Origin",
+                                    "Leave empty to verify extension Origin only",
+                                ))
+                                .changed()
+                            {
+                                browser_dirty = true;
+                            }
+                        });
+                    });
+                });
+            }
+        },
+    );
+    if browser_dirty {
+        draft.dirty = true;
+    }
 }
 
 fn render_download_tab(

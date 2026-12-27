@@ -483,6 +483,7 @@ pub struct SettingsDraft {
     pub adaptive_dl_mbps: String,
     pub adaptive_ul_mbps: String,
     pub bt_port_text: String,
+    pub browser_port_text: String,
     pub proxy_port_text: String,
     pub proxy_bypass_text: String,
     pub custom_trackers_text: String,
@@ -500,6 +501,7 @@ impl SettingsDraft {
             adaptive_dl_mbps: bytes_to_mbps_str(settings.speed_limit.adaptive.link_down),
             adaptive_ul_mbps: bytes_to_mbps_str(settings.speed_limit.adaptive.link_up),
             bt_port_text: settings.download.bt_listen_port.to_string(),
+            browser_port_text: settings.browser.port.to_string(),
             proxy_port_text: settings.proxy.port.to_string(),
             proxy_bypass_text: settings.proxy.bypass.join(", "),
             custom_trackers_text: settings.tracker.custom_trackers.join("\n"),
@@ -522,6 +524,11 @@ impl SettingsDraft {
             && port >= 1024
         {
             s.download.bt_listen_port = port;
+        }
+        if let Ok(port) = self.browser_port_text.trim().parse::<u16>()
+            && port >= 1024
+        {
+            s.browser.port = port;
         }
         if let Ok(port) = self.proxy_port_text.trim().parse::<u16>()
             && port > 0

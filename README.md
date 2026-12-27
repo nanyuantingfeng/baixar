@@ -37,6 +37,9 @@
 - **System Tray First**
   - Runs silently in the menu bar (`LSUIElement` / `Accessory` mode on macOS — zero Dock clutter) with live `↓ / ↑` menu bar throughput speedometer.
   - Click the tray icon from any window or macOS Space to immediately raise and focus Baixar; click again when frontmost to hide.
+- **Browser Download Interception (Chrome / Edge / Arc / Brave)**
+  - Includes a Manifest V3 browser extension (`extensions/chrome/`) paired with an embedded localhost RPC & real-time SSE bridge (`127.0.0.1:21300`) protected against web-page CSRF.
+  - Automatically intercepts browser HTTP/HTTPS downloads (forwarding authenticated `Cookie`, `Referer`, `User-Agent`, and server-resolved filenames), handles `magnet:` link clicks and context-menu actions, streams live progress in the popup, and safely falls back to native browser downloads when Baixar is offline.
 - **Reliable Persistence & Speed Control**
   - Three-tier speed limits (**Standard**, **Limited**, and **Auto** time-window / adaptive link caps) via an async token bucket.
   - SQLite WAL database (`baixar.db`) for tasks, files, transfer totals, notifications, and trackers, plus atomic `settings.json` writes with automatic corruption backup/recovery.
@@ -60,6 +63,7 @@ Download the latest release for your platform from the [GitHub Releases](https:/
 - **macOS (Apple Silicon / Intel)**: `Baixar-v*-macos-arm64.app.zip` or `Baixar-v*-macos-x86_64.app.zip` (unzip and drag `Baixar.app` to `/Applications`), or standalone CLI tarball `baixar-v*-macos-*.tar.gz`.
 - **Linux (`x86_64`)**: `baixar-v*-linux-x86_64.tar.gz`
 - **Windows (`x86_64`)**: `baixar-v*-windows-x86_64.zip`
+- **Chrome / Chromium Extension**: `baixar-chrome-extension-v*.zip` (unzip, open `chrome://extensions`, enable **Developer mode**, and click **Load unpacked** — or load `extensions/chrome` directly from a source checkout).
 
 > **macOS Gatekeeper note**: Releases are ad-hoc signed. If macOS blocks the first launch, run `xattr -cr /Applications/Baixar.app` or right-click → **Open**.
 

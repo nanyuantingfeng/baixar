@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Baixar 浏览器接管设置</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="page">
+    <header class="page-header">
+      <div class="title-wrap">
+        <svg class="logo" width="36" height="36" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+          <rect width="512" height="512" rx="112" fill="#2563EB"/>
+          <path d="M256 120V308M256 308L176 228M256 308L336 228" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M148 380H364" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <h1>Baixar 浏览器接管设置</h1>
+          <p>配置 Chrome 下载拦截规则、Cookie 登录态透传以及本地客户端连接端口。</p>
+        </div>
+      </div>
+    </header>
+
+    <form id="settings-form" action="#save" method="POST">
+      <fieldset class="panel">
+        <legend>客户端连接</legend>
+
+        <div class="grid-two">
+          <div class="field">
+            <label for="port">本地 RPC 端口 (127.0.0.1) <span aria-hidden="true">*</span></label>
+            <input
+              id="port"
+              name="port"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{4,5}"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="port-hint"
+              required
+            >
+            <span id="port-hint" class="hint">默认 <code>21300</code>，与 Baixar「设置 → 通用与外观 → 浏览器扩展接管」一致。</span>
+          </div>
+
+          <div class="field">
+            <label for="token">接口校验密钥（可选）</label>
+            <input
+              id="token"
+              name="token"
+              type="password"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="token-hint"
+            >
+            <span id="token-hint" class="hint">若客户端未配置密钥，保持留空即可。</span>
+          </div>
+        </div>
+
+        <div class="test-bar">
+          <button id="test-btn" type="button" class="btn-secondary">测试连接</button>
+          <span id="test-status" class="status-msg" role="status" aria-live="polite"></span>
+        </div>
+      </fieldset>
+
+      <fieldset class="panel">
+        <legend>拦截与回退行为</legend>
+
+        <div class="toggle-list">
+          <div class="toggle-item">
+            <div class="toggle-copy">
+              <label for="enabled">自动拦截 Chrome 下载请求</label>
+              <span class="hint">自动接管 HTTP / HTTPS 下载任务；按住 Option / Alt 点击链接可单次跳过。</span>
+            </div>
+            <input id="enabled" name="enabled" type="checkbox" switch role="switch" class="ui-switch">
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-copy">
+              <label for="sendCookies">自动透传站点 Cookie、Referer 与 User-Agent</label>
+              <span class="hint">支持需要登录态校验、防盗链或签名会话的私有文件分段加速下载。</span>
+            </div>
+            <input id="sendCookies" name="sendCookies" type="checkbox" switch role="switch" class="ui-switch">
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-copy">
+              <label for="fallbackToBrowser">客户端未启动时自动回退 Chrome 原生下载</label>
+              <span class="hint">推荐开启，确保 Baixar 未运行时不会丢失任何浏览器下载任务。</span>
+            </div>
+            <input id="fallbackToBrowser" name="fallbackToBrowser" type="checkbox" switch role="switch" class="ui-switch">
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-copy">
+              <label for="interceptMagnets">接管网页上的 Magnet 磁力链接点击</label>
+              <span class="hint">点击 <code>magnet:?</code> 链接时直接交由 Baixar 内置 BitTorrent 引擎下载。</span>
+            </div>
+            <input id="interceptMagnets" name="interceptMagnets" type="checkbox" switch role="switch" class="ui-switch">
+          </div>
+
+          <div class="toggle-item">
+            <div class="toggle-copy">
+              <label for="notifyOnHandoff">接管下载时发送浏览器系统通知</label>
+              <span class="hint">默认关闭（扩展图标角标会显示 ✓ 反馈，避免重复打扰）。</span>
+            </div>
+            <input id="notifyOnHandoff" name="notifyOnHandoff" type="checkbox" switch role="switch" class="ui-switch">
+          </div>
+        </div>
+      </fieldset>
+
+      <fieldset class="panel">
+        <legend>过滤规则与免拦截站点</legend>
+
+        <div class="grid-two">
+          <div class="field">
+            <label for="minSizeKB">最小拦截文件体积 (KB)</label>
+            <input
+              id="minSizeKB"
+              name="minSizeKB"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]+"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              aria-describedby="size-hint"
+              required
+            >
+            <span id="size-hint" class="hint">填 <code>0</code> 表示拦截全部大小；填 <code>1024</code> 表示仅拦截 ≥ 1 MB 的文件。</span>
+          </div>
+
+          <div class="field">
+            <label for="excludedExtensions">跳过拦截的扩展名（逗号分隔）</label>
+            <input
+              id="excludedExtensions"
+              name="excludedExtensions"
+              type="text"
+              autocorrect="off"
+              autocapitalize="none"
+              spellcheck="false"
+              placeholder="crx, user.js"
+              aria-describedby="ext-hint"
+            >
+            <span id="ext-hint" class="hint">匹配这些后缀的文件将保留给 Chrome 直接处理。</span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="bypassDomains">免拦截站点域名（每行一个，支持子域名匹配）</label>
+          <textarea
+            id="bypassDomains"
+            name="bypassDomains"
+            rows="4"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            placeholder="example.com&#10;internal.corp.local"
+          ></textarea>
+        </div>
+      </fieldset>
+
+      <div class="actions-bar">
+        <button id="reset-btn" type="button" class="btn-secondary">恢复默认</button>
+        <div class="save-group">
+          <span id="save-status" class="status-msg" role="status" aria-live="polite"></span>
+          <button id="save-btn" type="submit" class="btn-primary">保存设置</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>

@@ -11,6 +11,7 @@ use crate::error::CoreResult;
 use crate::format::ByteUnitSystem;
 
 pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+pub const DEFAULT_BROWSER_RPC_PORT: u16 = 21300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -340,6 +341,24 @@ impl Default for GeneralSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserIntegrationSettings {
+    pub enabled: bool,
+    pub port: u16,
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for BrowserIntegrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: DEFAULT_BROWSER_RPC_PORT,
+            token: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub version: u32,
@@ -348,6 +367,8 @@ pub struct AppSettings {
     pub speed_limit: SpeedLimitSettings,
     pub proxy: ProxySettings,
     pub tracker: TrackerSettings,
+    #[serde(default)]
+    pub browser: BrowserIntegrationSettings,
 }
 
 impl Default for AppSettings {
@@ -359,6 +380,7 @@ impl Default for AppSettings {
             speed_limit: SpeedLimitSettings::default(),
             proxy: ProxySettings::default(),
             tracker: TrackerSettings::default(),
+            browser: BrowserIntegrationSettings::default(),
         }
     }
 }
@@ -377,6 +399,9 @@ impl AppSettings {
             self.speed_limit.adaptive.headroom_percent.clamp(1, 100);
         self.tracker.max_tracker_count = self.tracker.max_tracker_count.clamp(5, 200);
         self.tracker.sync_interval_hours = self.tracker.sync_interval_hours.clamp(1, 168);
+        if self.browser.port < 1024 {
+            self.browser.port = DEFAULT_BROWSER_RPC_PORT;
+        }
         if self.general.default_save_dir.trim().is_empty() {
             self.general.default_save_dir = default_downloads_dir().to_string_lossy().to_string();
         }
@@ -501,6 +526,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("auto_open_on_complete");
+        legacy_value.as_object_mut().unwrap().remove("browser");
         std::fs::write(
             store.path(),
             serde_json::to_string_pretty(&legacy_value).unwrap(),
@@ -509,6 +535,8 @@ mod tests {
         let migrated = store.load().unwrap();
         assert_eq!(migrated.download.split, 12);
         assert!(!migrated.general.auto_open_on_complete);
+        assert!(migrated.browser.enabled);
+        assert_eq!(migrated.browser.port, DEFAULT_BROWSER_RPC_PORT);
 
         std::fs::write(store.path(), "{invalid json").unwrap();
         let recovered = store.load().unwrap();

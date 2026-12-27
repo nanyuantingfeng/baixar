@@ -240,6 +240,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Package Chrome extension archive
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          EXT_ZIP="baixar-chrome-extension-${VERSION}.zip"
+          (cd extensions/chrome && zip -r "../../artifacts/${EXT_ZIP}" . -x "*.DS_Store")
+          (cd artifacts && sha256sum "${EXT_ZIP}" > checksums-chrome-extension.sha256)
+
       - name: Assemble SHA256SUMS.txt
         run: |
           cat artifacts/checksums-*.sha256 | sort -k2 > artifacts/SHA256SUMS.txt

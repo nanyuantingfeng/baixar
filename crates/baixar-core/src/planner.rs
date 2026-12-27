@@ -560,7 +560,7 @@ fn shown_speed(s: &Segment, now: Instant) -> Option<f64> {
         .since
         .filter(|_| s.worker.is_some() && s.got >= SHOWN_BYTES)?;
     let took = now.saturating_duration_since(since);
-    (took >= SHOWN_IN).then(|| s.got as f64 / took.as_secs_f64())
+    (took >= SHOWN_IN).then_some(s.got as f64 / took.as_secs_f64())
 }
 
 fn compute_cuts(from: u64, end: u64, k: u64) -> Vec<u64> {

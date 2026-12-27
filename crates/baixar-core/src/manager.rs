@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use parking_lot::{Condvar, Mutex, RwLock};
 use reqwest::Client;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
@@ -28,6 +28,9 @@ use crate::model::{
     TransferStats,
 };
 use crate::sanitize::{incomplete_path, part_state_path, sanitize_filename};
+use crate::rpc::{
+    BrowserDispatchFn, BrowserRpcAction, BrowserRpcReply, BrowserRpcServer, BrowserTaskSpec,
+};
 use crate::settings::{
     AppSettings, FileDeletionMode, SettingsStore, TurtleMode, default_data_dir,
 };
@@ -48,11 +51,16 @@ type SharedEventTx = Arc<RwLock<Option<broadcast::Sender<CoreEvent>>>>;
 #[derive(Clone)]
 pub struct SnapshotReader {
     snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
+    rev_rx: watch::Receiver<u64>,
 }
 
 impl SnapshotReader {
     pub fn snapshot(&self) -> Arc<CoreSnapshot> {
         self.snapshot.read().clone()
+    }
+
+    pub fn subscribe_revisions(&self) -> watch::Receiver<u64> {
+        self.rev_rx.clone()
     }
 }
 
@@ -61,6 +69,7 @@ impl SnapshotReader {
 pub struct CoreHandle {
     cmd_tx: mpsc::UnboundedSender<CoreCommand>,
     snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
+    rev_rx: watch::Receiver<u64>,
     event_tx: SharedEventTx,
     wake_cb: WakeCallback,
     shutdown_done: ShutdownSignal,
@@ -89,6 +98,7 @@ impl CoreHandle {
     pub fn snapshot_reader(&self) -> SnapshotReader {
         SnapshotReader {
             snapshot: self.snapshot.clone(),
+            rev_rx: self.rev_rx.clone(),
         }
     }
 
@@ -140,6 +150,10 @@ enum InternalEvent {
     },
     BtInitFailed {
         message: String,
+    },
+    BrowserRpc {
+        action: BrowserRpcAction,
+        reply: tokio::sync::oneshot::Sender<Result<BrowserRpcReply, String>>,
     },
 }
 
@@ -208,6 +222,7 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
     });
 
     let snapshot = Arc::new(RwLock::new(initial_snapshot));
+    let (rev_tx, rev_rx) = watch::channel(1u64);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (raw_event_tx, _) = broadcast::channel(128);
     let event_tx: SharedEventTx = Arc::new(RwLock::new(Some(raw_event_tx)));
@@ -217,6 +232,7 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
     let handle = CoreHandle {
         cmd_tx,
         snapshot: snapshot.clone(),
+        rev_rx: rev_rx.clone(),
         event_tx: event_tx.clone(),
         wake_cb: wake_cb.clone(),
         shutdown_done: shutdown_done.clone(),
@@ -251,6 +267,8 @@ pub fn start_core(data_dir_override: Option<PathBuf>) -> CoreResult<CoreHandle> 
                     tracker_last_sync_at,
                     speed_limit,
                     snapshot,
+                    rev_tx,
+                    rev_rx,
                     event_tx,
                     wake_cb,
                 );
@@ -284,6 +302,7 @@ struct CoreRunner {
     bt_has_torrents: bool,
     active_http: HashMap<String, ActiveHttpRuntime>,
     bt_engine: Option<Arc<BtEngine>>,
+    browser_rpc: Option<BrowserRpcServer>,
     global_dl_limiter: Arc<BandwidthLimiter>,
     speed_limit: SpeedLimitState,
     speed_history: VecDeque<SpeedPoint>,
@@ -300,6 +319,8 @@ struct CoreRunner {
     tracker_syncing: bool,
     tracker_last_sync_at: Option<i64>,
     snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
+    rev_tx: watch::Sender<u64>,
+    rev_rx: watch::Receiver<u64>,
     event_tx: SharedEventTx,
     wake_cb: WakeCallback,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
@@ -310,6 +331,7 @@ struct CoreRunner {
     bt_completed_notified: HashSet<String>,
     bt_seeding_started: HashMap<String, Instant>,
     last_bt_bytes: HashMap<String, (u64, u64)>,
+    recent_browser_handoffs: HashMap<String, (Instant, String)>,
 }
 
 impl Drop for CoreRunner {
@@ -339,6 +361,8 @@ impl CoreRunner {
         tracker_last_sync_at: Option<i64>,
         speed_limit: SpeedLimitState,
         snapshot: Arc<RwLock<Arc<CoreSnapshot>>>,
+        rev_tx: watch::Sender<u64>,
+        rev_rx: watch::Receiver<u64>,
         event_tx: SharedEventTx,
         wake_cb: WakeCallback,
     ) -> Self {
@@ -382,6 +406,7 @@ impl CoreRunner {
             bt_has_torrents: false,
             active_http: HashMap::new(),
             bt_engine: None,
+            browser_rpc: None,
             global_dl_limiter,
             speed_limit,
             speed_history: VecDeque::with_capacity(SPEED_HISTORY_CAP),
@@ -398,6 +423,8 @@ impl CoreRunner {
             tracker_syncing: false,
             tracker_last_sync_at,
             snapshot,
+            rev_tx,
+            rev_rx,
             event_tx,
             wake_cb,
             internal_tx,
@@ -408,6 +435,7 @@ impl CoreRunner {
             bt_completed_notified,
             bt_seeding_started: HashMap::new(),
             last_bt_bytes: HashMap::new(),
+            recent_browser_handoffs: HashMap::new(),
         }
     }
 
@@ -524,6 +552,8 @@ impl CoreRunner {
             });
         }
 
+        self.reconcile_browser_rpc().await;
+
         // Trigger initial tracker sync if auto-sync enabled and stale/empty.
         if self.settings.tracker.auto_sync {
             let interval_ms = i64::from(self.settings.tracker.sync_interval_hours) * 3_600_000;
@@ -613,24 +643,7 @@ impl CoreRunner {
                 }
             }
             CoreCommand::ClearStopped => {
-                let ids: Vec<String> = self
-                    .tasks
-                    .values()
-                    .filter(|t| t.status.is_stopped_group())
-                    .map(|t| t.id.clone())
-                    .collect();
-                if !ids.is_empty() {
-                    for id in &ids {
-                        self.remove_bt_if_present(id, false).await;
-                        if let Some(removed) = self.tasks.remove(id) {
-                            self.purge_task_tracking(id, &removed);
-                        }
-                    }
-                    self.task_order.retain(|id| self.tasks.contains_key(id));
-                    self.shrink_tracking_maps();
-                    self.mark_tasks_structure_changed();
-                    let _ = self.db.delete_tasks(&ids);
-                }
+                let _ = self.clear_stopped_tasks().await;
             }
             CoreCommand::UpdateBtSelectedFiles { id, selected_files } => {
                 self.cmd_update_bt_selected_files(&id, selected_files).await;
@@ -649,10 +662,14 @@ impl CoreRunner {
                         != self.settings.download.connect_timeout_secs
                     || updated.download.socket_timeout_secs
                         != self.settings.download.socket_timeout_secs;
+                let browser_rpc_changed = updated.browser != self.settings.browser;
                 self.settings = updated;
                 self.refresh_settings_cache();
                 if http_client_changed {
                     self.shared_http_client = None;
+                }
+                if browser_rpc_changed {
+                    self.reconcile_browser_rpc().await;
                 }
                 if let Err(err) = self.settings_store.save(&self.settings) {
                     self.emit_toast(format!("保存设置失败: {err}"), true);
@@ -677,11 +694,11 @@ impl CoreRunner {
         }
     }
 
-    fn cmd_add_http(&mut self, req: CreateHttpTaskRequest) {
+    fn handle_command_add_http(&mut self, req: CreateHttpTaskRequest) -> Option<String> {
         let url = req.url.trim().to_string();
         if url.is_empty() {
             self.emit_toast("请输入有效的下载链接".to_string(), true);
-            return;
+            return None;
         }
         let save_dir = req
             .save_dir
@@ -751,14 +768,23 @@ impl CoreRunner {
 
         let _ = self.db.upsert_task(&task);
         self.task_order.insert(0, id.clone());
-        self.tasks.insert(id, Arc::new(task));
+        self.tasks.insert(id.clone(), Arc::new(task));
         self.mark_tasks_structure_changed();
+        Some(id)
     }
 
-    async fn cmd_add_magnet(&mut self, req: CreateMagnetTaskRequest) {
+    fn cmd_add_http(&mut self, req: CreateHttpTaskRequest) {
+        let _ = self.handle_command_add_http(req);
+    }
+
+    async fn handle_command_add_magnet(
+        &mut self,
+        req: CreateMagnetTaskRequest,
+    ) -> Result<String, String> {
         let Some(bt) = self.bt_engine.clone() else {
-            self.emit_toast("BitTorrent 引擎正在初始化，请稍候重试".to_string(), true);
-            return;
+            let msg = "BitTorrent 引擎正在初始化，请稍候重试".to_string();
+            self.emit_toast(msg.clone(), true);
+            return Err(msg);
         };
 
         let magnet = req.magnet_uri.trim().to_string();
@@ -779,7 +805,7 @@ impl CoreRunner {
                 let fallback_name = extract_magnet_display_name(&magnet)
                     .or_else(|| extract_magnet_info_hash(&magnet))
                     .unwrap_or_else(|| snap.name.clone());
-                self.upsert_bt_task_from_snapshot(
+                let id = self.upsert_bt_task_from_snapshot(
                     TaskType::Magnet,
                     Some(magnet),
                     None,
@@ -787,11 +813,18 @@ impl CoreRunner {
                     fallback_name,
                     snap,
                 );
+                Ok(id)
             }
             Err(err) => {
-                self.emit_toast(format!("添加磁力任务失败: {err}"), true);
+                let msg = format!("添加磁力任务失败: {err}");
+                self.emit_toast(msg.clone(), true);
+                Err(msg)
             }
         }
+    }
+
+    async fn cmd_add_magnet(&mut self, req: CreateMagnetTaskRequest) {
+        let _ = self.handle_command_add_magnet(req).await;
     }
 
     async fn cmd_add_torrent(&mut self, req: CreateTorrentTaskRequest) {
@@ -862,7 +895,7 @@ impl CoreRunner {
         save_dir: &str,
         fallback_name: String,
         snap: BtTaskSnapshot,
-    ) {
+    ) -> String {
         let now = Utc::now().timestamp_millis();
 
         // Check if an existing task matches this info_hash in O(1).
@@ -887,13 +920,14 @@ impl CoreRunner {
                 let _ = self.db.upsert_task(task);
                 self.rqbit_to_task
                     .insert(snap.rqbit_id, existing_id.clone());
-                self.infohash_to_task.insert(hash_lower, existing_id);
+                self.infohash_to_task
+                    .insert(hash_lower, existing_id.clone());
                 self.bt_has_torrents = true;
                 let task_ref = task_arc.clone();
                 self.update_bt_known_state(snap.rqbit_id, &task_ref);
                 self.mark_tasks_structure_changed();
             }
-            return;
+            return existing_id;
         }
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -968,8 +1002,9 @@ impl CoreRunner {
         self.bt_has_torrents = true;
         self.update_bt_known_state(snap.rqbit_id, &task_arc);
         self.task_order.insert(0, id.clone());
-        self.tasks.insert(id, task_arc);
+        self.tasks.insert(id.clone(), task_arc);
         self.mark_tasks_structure_changed();
+        id
     }
 
     async fn cmd_pause_task(&mut self, id: &str) {
@@ -1621,6 +1656,99 @@ impl CoreRunner {
             InternalEvent::BtInitFailed { message } => {
                 self.emit_toast(format!("BitTorrent 引擎初始化失败: {message}"), true);
             }
+            InternalEvent::BrowserRpc { action, reply } => match action {
+                BrowserRpcAction::ClearStopped => {
+                    let count = self.clear_stopped_tasks().await;
+                    let _ = reply.send(Ok(BrowserRpcReply::Cleared(count)));
+                }
+                BrowserRpcAction::AddTasks(specs) => {
+                    const DEDUP_WINDOW: Duration = Duration::from_secs(2);
+                    let now_inst = Instant::now();
+                    self.recent_browser_handoffs
+                        .retain(|_, (ts, _)| now_inst.saturating_duration_since(*ts) < DEDUP_WINDOW);
+
+                    let mut created_ids = Vec::with_capacity(specs.len());
+                    let mut newly_added_count = 0usize;
+                    let mut last_err = None;
+                    let mut first_label = None;
+
+                    for spec in specs {
+                        match spec {
+                            BrowserTaskSpec::Http(req) => {
+                                let url_key = req.url.trim().to_string();
+                                if let Some((_, existing_id)) =
+                                    self.recent_browser_handoffs.get(&url_key)
+                                    && self.tasks.contains_key(existing_id)
+                                {
+                                    created_ids.push(existing_id.clone());
+                                    continue;
+                                }
+                                let label = req
+                                    .filename
+                                    .clone()
+                                    .or_else(|| filename_from_url(&req.url))
+                                    .unwrap_or_else(|| req.url.clone());
+                                if let Some(id) = self.handle_command_add_http(req) {
+                                    self.recent_browser_handoffs
+                                        .insert(url_key, (now_inst, id.clone()));
+                                    if first_label.is_none() {
+                                        first_label = Some(label);
+                                    }
+                                    newly_added_count += 1;
+                                    created_ids.push(id);
+                                } else {
+                                    last_err = Some("invalid_http_url".to_string());
+                                }
+                            }
+                            BrowserTaskSpec::Magnet(req) => {
+                                let url_key = req.magnet_uri.trim().to_string();
+                                if let Some((_, existing_id)) =
+                                    self.recent_browser_handoffs.get(&url_key)
+                                    && self.tasks.contains_key(existing_id)
+                                {
+                                    created_ids.push(existing_id.clone());
+                                    continue;
+                                }
+                                let label = extract_magnet_display_name(&req.magnet_uri)
+                                    .unwrap_or_else(|| "Magnet".to_string());
+                                match self.handle_command_add_magnet(req).await {
+                                    Ok(id) => {
+                                        self.recent_browser_handoffs
+                                            .insert(url_key, (now_inst, id.clone()));
+                                        if first_label.is_none() {
+                                            first_label = Some(label);
+                                        }
+                                        newly_added_count += 1;
+                                        created_ids.push(id);
+                                    }
+                                    Err(err) => {
+                                        last_err = Some(err);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !created_ids.is_empty() {
+                        if newly_added_count > 0 {
+                            let msg = if newly_added_count == 1 {
+                                format!(
+                                    "已接管浏览器下载: {}",
+                                    first_label.unwrap_or_else(|| "新任务".to_string())
+                                )
+                            } else {
+                                format!("已接管 {} 个浏览器下载任务", newly_added_count)
+                            };
+                            self.emit_toast(msg, false);
+                        }
+                        let _ = reply.send(Ok(BrowserRpcReply::Added(created_ids)));
+                    } else {
+                        let _ = reply.send(Err(
+                            last_err.unwrap_or_else(|| "no_tasks_accepted".to_string())
+                        ));
+                    }
+                }
+            },
         }
     }
 
@@ -2050,8 +2178,64 @@ impl CoreRunner {
         });
 
         *self.snapshot.write() = next;
+        let _ = self.rev_tx.send(rev);
         if let Some(cb) = self.wake_cb.read().as_ref() {
             cb();
+        }
+    }
+
+    async fn clear_stopped_tasks(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .tasks
+            .values()
+            .filter(|t| t.status.is_stopped_group())
+            .map(|t| t.id.clone())
+            .collect();
+        let count = ids.len();
+        if !ids.is_empty() {
+            for id in &ids {
+                self.remove_bt_if_present(id, false).await;
+                if let Some(removed) = self.tasks.remove(id) {
+                    self.purge_task_tracking(id, &removed);
+                }
+            }
+            self.task_order.retain(|id| self.tasks.contains_key(id));
+            self.shrink_tracking_maps();
+            self.mark_tasks_structure_changed();
+            let _ = self.db.delete_tasks(&ids);
+        }
+        count
+    }
+
+    async fn reconcile_browser_rpc(&mut self) {
+        if let Some(prev) = self.browser_rpc.take() {
+            prev.stop().await;
+        }
+        if !self.settings.browser.enabled {
+            return;
+        }
+        let port = self.settings.browser.port;
+        let token = self.settings.browser.token.clone();
+        let reader = SnapshotReader {
+            snapshot: self.snapshot.clone(),
+            rev_rx: self.rev_rx.clone(),
+        };
+        let internal_tx = self.internal_tx.clone();
+        let dispatch: BrowserDispatchFn = Arc::new(move |action| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = internal_tx.send(InternalEvent::BrowserRpc { action, reply: tx });
+            rx
+        });
+        match BrowserRpcServer::start(port, token, reader, dispatch).await {
+            Ok(server) => {
+                self.browser_rpc = Some(server);
+            }
+            Err(err) => {
+                warn!(
+                    port,
+                    "browser extension RPC bridge could not bind 127.0.0.1:{port}: {err}"
+                );
+            }
         }
     }
 
@@ -2059,6 +2243,9 @@ impl CoreRunner {
         info!("shutting down baixar-core");
         *self.event_tx.write() = None;
         *self.wake_cb.write() = None;
+        if let Some(rpc) = self.browser_rpc.take() {
+            rpc.stop().await;
+        }
         self.shared_http_client = None;
         let mut http_handles = Vec::new();
         for (_, active) in self.active_http.drain() {

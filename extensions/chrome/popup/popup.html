@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <title>Baixar 下载接管助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" width="26" height="26" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+        <rect width="512" height="512" rx="112" fill="#2563EB"/>
+        <path d="M256 120V308M256 308L176 228M256 308L336 228" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
+        <path d="M148 380H364" stroke="#FFFFFF" stroke-width="46" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-text">
+        <h1>Baixar</h1>
+        <p id="speed-subtitle">浏览器下载接管</p>
+      </div>
+    </div>
+    <div id="conn-badge" class="conn-badge" data-state="checking" role="status" aria-live="polite">
+      <span class="conn-dot" aria-hidden="true"></span>
+      <span id="conn-label">检测中</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="section-block controls-block" aria-label="拦截开关控制">
+      <div class="switch-row">
+        <div class="row-copy">
+          <label for="toggle-enabled" class="row-title">自动拦截浏览器下载</label>
+          <span class="row-hint">按住 Option / Alt 点击链接可单次跳过</span>
+        </div>
+        <input id="toggle-enabled" name="enabled" type="checkbox" switch role="switch" class="ui-switch">
+      </div>
+
+      <div id="site-row" class="switch-row has-divider" hidden>
+        <div class="row-copy">
+          <label for="toggle-site" class="row-title">在此站点启用拦截</label>
+          <span id="site-hostname" class="row-hint mono"></span>
+        </div>
+        <input id="toggle-site" name="site_enabled" type="checkbox" switch role="switch" class="ui-switch">
+      </div>
+    </section>
+
+    <form id="quick-add-form" class="section-block quick-form" action="#add" method="POST" aria-labelledby="quick-add-heading">
+      <label id="quick-add-heading" for="quick-url" class="section-label">投递下载链接</label>
+      <div class="quick-input-group">
+        <input
+          id="quick-url"
+          name="url"
+          type="text"
+          placeholder="粘贴 HTTP / HTTPS 或 magnet:? 链接"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          enterkeyhint="send"
+          required
+        >
+        <button id="quick-submit" type="submit" class="btn-primary">下载</button>
+      </div>
+      <p id="quick-feedback" class="form-feedback" role="status" aria-live="polite" hidden></p>
+    </form>
+
+    <section class="section-block tasks-block" aria-labelledby="tasks-heading">
+      <div class="section-header">
+        <h2 id="tasks-heading" class="section-label">任务动态</h2>
+        <button id="clear-history" type="button" class="btn-ghost" hidden>清空</button>
+      </div>
+      <ul id="task-list" class="task-list"></ul>
+      <div id="empty-state" class="empty-state">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3v12m0 0-4-4m4 4 4-4"/>
+          <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+        </svg>
+        <span>暂无接管记录，点击下载链接或右键菜单即可自动接管</span>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="rule-summary" class="rule-summary mono">127.0.0.1:21300</span>
+    <button id="open-options" type="button" class="btn-settings">
+      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="4" y1="21" x2="4" y2="14"/>
+        <line x1="4" y1="10" x2="4" y2="3"/>
+        <line x1="12" y1="21" x2="12" y2="12"/>
+        <line x1="12" y1="8" x2="12" y2="3"/>
+        <line x1="20" y1="21" x2="20" y2="16"/>
+        <line x1="20" y1="12" x2="20" y2="3"/>
+        <line x1="1" y1="14" x2="7" y2="14"/>
+        <line x1="9" y1="8" x2="15" y2="8"/>
+        <line x1="17" y1="16" x2="23" y2="16"/>
+      </svg>
+      <span>设置</span>
+    </button>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

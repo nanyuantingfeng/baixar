@@ -1,0 +1,20 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>Baixar Flat Brand Icon</title>
+  <!-- Pure flat geometric squircle, zero shadows/gradients/bevels -->
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="#2563EB"/>
+  <!-- Bold flat download arrow -->
+  <path
+    d="M256 124V308M256 308L176 228M256 308L336 228"
+    stroke="#FFFFFF"
+    stroke-width="44"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Flat receiver tray bar -->
+  <path
+    d="M152 376H360"
+    stroke="#FFFFFF"
+    stroke-width="44"
+    stroke-linecap="round"
+  />
+</svg>
