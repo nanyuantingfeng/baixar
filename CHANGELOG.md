@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.4] - 2026-12-27
+
+### Added
+
+- **Chrome / Chromium Download Interceptor Extension (`extensions/chrome/`)**
+  - Added a Manifest V3 browser extension that intercepts Chrome HTTP/HTTPS downloads in `chrome.downloads.onDeterminingFilename` (with an `onChanged` fallback and synchronous concurrency lock to eliminate duplicate handoffs), forwarding authenticated `Cookie`s (including `HttpOnly`), `Referer`, `User-Agent`, and resolved server filenames to Baixar, and safely falling back to native browser downloads when Baixar is offline.
+  - Added webpage `magnet:?` click capture, `Option`/`Alt`+Click temporary single-download bypass, context-menu actions (link, media, multi-URL text selection), per-domain one-click bypass toggle, minimum size & extension filters, and automated `baixar-chrome-extension-v*.zip` packaging in GitHub Releases.
+  - Built a clean flat single-surface Popup & Options UI with real-time live task streaming and synchronized completed-task cleanup.
+- **Embedded Localhost Browser RPC & Real-Time SSE Bridge (`rpc`)**
+  - Added a zero-extra-dependency localhost HTTP/1.1 RPC & Server-Sent Events bridge (`127.0.0.1:21300` by default) in `baixar-core` supporting `GET /api/v1/status`, sub-millisecond `watch`-driven `GET /api/v1/events` live progress streaming, `POST /api/v1/downloads` (with 2s URL idempotency deduplication), and `POST /api/v1/clear-stopped`.
+  - Protected the localhost bridge against web-page CSRF / drive-by downloads via strict `Origin` filtering, mandatory `X-Baixar-Client` preflight enforcement, and optional constant-time `X-Baixar-Token` secret authentication, configurable live under *Settings -> General -> Browser Extension Bridge*.
+
+### Changed
+
+- **Flat Brand Logo & System Tray Icon Redesign (`assets/tray/`)**
+  - Replaced legacy 3D skeuomorphic app and tray icons with crisp flat geometric vector artwork (`logo.svg`, `logo-active.svg`, `tray.svg`) and regenerated all `512×512` app icons, `@2x` monochrome menu-bar template icons, and multi-resolution Chrome extension icons.
+
 ## [0.0.3] - 2026-12-26
 
 ### Added
@@ -86,7 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Homebrew Cask & Formula templates (`packaging/homebrew/`), renderer script (`scripts/render-homebrew.sh`), and automated publishing to `nanyuantingfeng/homebrew-tap` on stable releases.
   - CLI `--version` / `--help` flags for `baixar`.
 
-[Unreleased]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.3...HEAD
+[Unreleased]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.4...HEAD
+[0.0.4]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.3...v0.0.4
 [0.0.3]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.2...v0.0.3
 [0.0.2]: https://github.com/nanyuantingfeng/baixar/compare/v0.0.1...v0.0.2
 [0.0.1]: https://github.com/nanyuantingfeng/baixar/releases/tag/v0.0.1

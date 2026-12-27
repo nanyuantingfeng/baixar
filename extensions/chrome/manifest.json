@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Baixar Download Helper",
   "short_name": "Baixar",
-  "version": "0.1.0",
+  "version": "0.0.4",
   "description": "自动拦截 Chrome 浏览器下载请求（携带 Cookie 与 Referer）并交由 Baixar 高速多线程下载引擎接管。",
   "icons": {
     "16": "icons/icon-16.png",
